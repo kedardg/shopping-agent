@@ -1,0 +1,32 @@
+{
+  "reddit_combined": {
+    "url": "https://www.reddit.com/r/buildapcsales+deals+frugalmalefashion.rss",
+    "category": "reddit",
+    "poll_interval_minutes": 60
+  },
+  "slickdeals_frontpage": {
+    "url": "https://slickdeals.net/newsearch.php?mode=frontpage&searcharea=deals&searchin=first&rss=1",
+    "category": "slickdeals",
+    "poll_interval_minutes": 60
+  },
+  "slickdeals_popular": {
+    "url": "https://slickdeals.net/newsearch.php?mode=popdeals&searcharea=deals&searchin=first&rss=1",
+    "category": "slickdeals",
+    "poll_interval_minutes": 60
+  },
+  "dealnews": {
+    "url": "https://www.dealnews.com/c142/Electronics/?rss",
+    "category": "dealnews",
+    "poll_interval_minutes": 120
+  },
+  "bens_bargains": {
+    "url": "https://bensbargains.com/rss/",
+    "category": "bens_bargains",
+    "poll_interval_minutes": 120
+  },
+  "techbargains": {
+    "url": "https://www.techbargains.com/rss",
+    "category": "techbargains",
+    "poll_interval_minutes": 120
+  }
+}

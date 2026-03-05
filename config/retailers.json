@@ -1,0 +1,95 @@
+[
+  {
+    "name": "Best Buy",
+    "slug": "bestbuy",
+    "base_url": "https://www.bestbuy.com",
+    "scraping_method": "api",
+    "url_patterns": ["bestbuy.com/site/"],
+    "product_id_regex": "(?:/|skuId=)(\\d{7})",
+    "mcc_category": "electronics",
+    "api_config": {
+      "base_url": "https://api.bestbuy.com/v1",
+      "rate_limit_per_sec": 5
+    }
+  },
+  {
+    "name": "Woot",
+    "slug": "woot",
+    "base_url": "https://www.woot.com",
+    "scraping_method": "api",
+    "url_patterns": ["woot.com/"],
+    "product_id_regex": "/offers/([a-z0-9-]+)",
+    "mcc_category": "general",
+    "api_config": {
+      "base_url": "https://developer.woot.com/feed",
+      "rate_limit_per_sec": 2
+    }
+  },
+  {
+    "name": "Amazon",
+    "slug": "amazon",
+    "base_url": "https://www.amazon.com",
+    "scraping_method": "playwright",
+    "url_patterns": ["amazon.com/dp/", "amazon.com/gp/product/", "amazon.com/*/dp/"],
+    "product_id_regex": "/(?:dp|gp/product)/([A-Z0-9]{10})",
+    "mcc_category": "general"
+  },
+  {
+    "name": "Walmart",
+    "slug": "walmart",
+    "base_url": "https://www.walmart.com",
+    "scraping_method": "http",
+    "url_patterns": ["walmart.com/ip/"],
+    "product_id_regex": "/ip/(?:[^/]+/)?(\\d+)",
+    "mcc_category": "general"
+  },
+  {
+    "name": "Target",
+    "slug": "target",
+    "base_url": "https://www.target.com",
+    "scraping_method": "api",
+    "url_patterns": ["target.com/p/", "target.com/-/"],
+    "product_id_regex": "A-(\\d+)",
+    "mcc_category": "general",
+    "api_config": {
+      "base_url": "https://redsky.target.com/redsky_aggregations/v1",
+      "rate_limit_per_sec": 2
+    }
+  },
+  {
+    "name": "Ulta",
+    "slug": "ulta",
+    "base_url": "https://www.ulta.com",
+    "scraping_method": "http",
+    "url_patterns": ["ulta.com/p/"],
+    "product_id_regex": "pimprod(\\d+)",
+    "mcc_category": "beauty"
+  },
+  {
+    "name": "Newegg",
+    "slug": "newegg",
+    "base_url": "https://www.newegg.com",
+    "scraping_method": "playwright",
+    "url_patterns": ["newegg.com/p/", "newegg.com/*/p/"],
+    "product_id_regex": "/p/([A-Z0-9-]+)",
+    "mcc_category": "electronics"
+  },
+  {
+    "name": "Costco",
+    "slug": "costco",
+    "base_url": "https://www.costco.com",
+    "scraping_method": "http",
+    "url_patterns": ["costco.com/"],
+    "product_id_regex": "\\.(\\d+)\\.html",
+    "mcc_category": "warehouse"
+  },
+  {
+    "name": "Sam's Club",
+    "slug": "samsclub",
+    "base_url": "https://www.samsclub.com",
+    "scraping_method": "http",
+    "url_patterns": ["samsclub.com/p/"],
+    "product_id_regex": "/p/[^/]+/(\\d+)",
+    "mcc_category": "warehouse"
+  }
+]
