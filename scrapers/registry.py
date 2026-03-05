@@ -20,6 +20,7 @@ from scrapers.ulta import UltaScraper
 from scrapers.newegg import NeweggScraper
 from scrapers.costco import CostcoScraper
 from scrapers.samsclub import SamsClubScraper
+from scrapers.microcenter import MicroCenterScraper
 
 log = logging.getLogger(__name__)
 
@@ -36,6 +37,7 @@ _REGISTRY: dict[str, type] = {
     "newegg": NeweggScraper,
     "costco": CostcoScraper,
     "samsclub": SamsClubScraper,
+    "microcenter": MicroCenterScraper,
 }
 
 _scrapers: dict[str, BaseScraper | BrowserScraper] = {}

@@ -106,7 +106,7 @@ async def handle_track(parsed: dict, chat_id: int) -> str:
 
     retailer = detect_retailer(url)
     if not retailer:
-        return "Could not detect retailer from URL. Supported: Best Buy, Woot, Amazon, Walmart, Target, Ulta, Newegg, Costco, Sam's Club"
+        return "Could not detect retailer from URL. Supported: Best Buy, Woot, Amazon, Walmart, Target, Ulta, Newegg, Costco, Sam's Club, Micro Center"
 
     return await _track_item(url, retailer)
 

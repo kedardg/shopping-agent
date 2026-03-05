@@ -23,6 +23,7 @@ _RAKUTEN_SLUGS: dict[str, str] = {
     "Ulta": "ulta.com",
     "Newegg": "newegg.com",
     "Sam's Club": "samsclub.com",
+    "Micro Center": "microcenter.com",
 }
 
 _RATE_RE = re.compile(r"Up\s+to\s+([\d.]+)%\s+Cash\s+Back", re.IGNORECASE)

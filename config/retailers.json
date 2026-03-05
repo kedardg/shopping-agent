@@ -91,5 +91,14 @@
     "url_patterns": ["samsclub.com/p/"],
     "product_id_regex": "/p/[^/]+/(\\d+)",
     "mcc_category": "warehouse"
+  },
+  {
+    "name": "Micro Center",
+    "slug": "microcenter",
+    "base_url": "https://www.microcenter.com",
+    "scraping_method": "http",
+    "url_patterns": ["microcenter.com/product/"],
+    "product_id_regex": "/product/(\\d+)",
+    "mcc_category": "electronics"
   }
 ]
