@@ -51,7 +51,7 @@
 
 ## Deal Feed
 
-- `deals/rss_fetcher.py` — Reddit, Slickdeals, DealNews, Ben's Bargains, TechBargains
+- `deals/rss_fetcher.py` — Reddit, Slickdeals, DealNews, Ben's Bargains, TechBargains, The Verge Deals
 - `deals/twitter_fetcher.py` — Twitter/X via AIsa API (~$0.0004/query), monitors @waborose, @IGNDeals, etc.
 - `deals/classifier.py` — Regex scoring + optional Ollama LLM (60/40 blend)
 - `deals/dedup.py` — URL dedup against DB

@@ -38,9 +38,9 @@ async def fetch_slickdeals(state: DealFeedState) -> dict:
 
 
 async def fetch_other_feeds(state: DealFeedState) -> dict:
-    """Fetch DealNews, Ben's Bargains, TechBargains."""
+    """Fetch DealNews, Ben's Bargains, TechBargains, The Verge Deals."""
     entries = []
-    for feed in ["dealnews", "bens_bargains", "techbargains"]:
+    for feed in ["dealnews", "bens_bargains", "techbargains", "verge_deals"]:
         entries += await rss_fetcher.fetch(feed)
     return {"raw_entries": entries}
 

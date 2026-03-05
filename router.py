@@ -398,7 +398,7 @@ async def handle_deals(parsed: dict, chat_id: int) -> str:
         all_entries = []
         for feed_name in ["reddit_combined", "slickdeals_frontpage",
                           "slickdeals_popular", "dealnews",
-                          "bens_bargains", "techbargains"]:
+                          "bens_bargains", "techbargains", "verge_deals"]:
             entries = await rss_fetcher.fetch(feed_name)
             all_entries.extend(entries)
         new_entries = await dedup.filter_new(all_entries)

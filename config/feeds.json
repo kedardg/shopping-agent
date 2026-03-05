@@ -28,5 +28,10 @@
     "url": "https://www.techbargains.com/rss",
     "category": "techbargains",
     "poll_interval_minutes": 120
+  },
+  "verge_deals": {
+    "url": "https://www.theverge.com/rss/good-deals/index.xml",
+    "category": "verge_deals",
+    "poll_interval_minutes": 60
   }
 }
