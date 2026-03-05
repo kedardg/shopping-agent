@@ -12,6 +12,7 @@ from lib.db import get_connection, seed_retailers, insert_price_history
 from lib.file_utils import load_json
 from lib.telegram_utils import format_price, format_price_card
 from scrapers.registry import get_scraper, has_scraper
+from cashback.optimizer import calculate_effective_price
 
 log = logging.getLogger(__name__)
 
@@ -81,10 +82,11 @@ async def handle_help(parsed: dict, chat_id: int) -> str:
         "<b>Price Tracker Commands</b>\n\n"
         "/track &lt;url&gt; - Track a product by URL\n"
         "/list - Show all tracked items\n"
-        "/status &lt;id&gt; - Price history for an item\n"
+        "/status &lt;id&gt; - Price history + cashback for an item\n"
         "/setthreshold &lt;id&gt; &lt;%&gt; - Set price drop alert threshold\n"
         "/bought &lt;id&gt; [price] - Mark item as purchased\n"
         "/cancel &lt;id&gt; - Stop tracking an item\n"
+        "/addcard - Add a credit card for cashback optimization\n"
         "/deals - Today's deal digest\n"
         "/backup - Create database backup"
     )
@@ -263,6 +265,19 @@ async def handle_status(parsed: dict, chat_id: int) -> str:
         lines.append("\nRecent prices:")
         for r in recent:
             lines.append(f"  {format_price(r['price'])} @ {r['fetched_at']}")
+
+    # Effective price with cashback optimization
+    latest_price = recent[0]["price"] if recent else None
+    if latest_price and latest_price > 0:
+        optimized = await calculate_effective_price(latest_price, item["retailer_name"])
+        if optimized:
+            lines.append(f"\n<b>Best Cashback</b>")
+            lines.append(f"  Card: {optimized['card']}")
+            if optimized.get("portal"):
+                lines.append(f"  Portal: {optimized['portal']} ({optimized['portal_pct']}%)")
+            lines.append(f"  Card bonus: {optimized['card_bonus_pct']}%")
+            lines.append(f"  Total return: {optimized['total_return_pct']}%")
+            lines.append(f"  Effective: {format_price(optimized['effective_price'])}")
 
     return "\n".join(lines)
 

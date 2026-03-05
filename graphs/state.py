@@ -22,7 +22,7 @@ class PriceCheckState(TypedDict):
     results: Annotated[list[dict], operator.add]         # scraped prices (fan-in)
     alerts: list[dict]                                   # items that triggered threshold
     cashback: list[dict]                                 # optimal card+portal per alert
-    notifications: list[str]                             # formatted messages to send
+    notifications: list[dict]                             # {text: str, item_id: int} for send
     chat_id: int                                         # Telegram chat ID
 
 

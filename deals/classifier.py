@@ -1,18 +1,26 @@
 """Deal classification and scoring.
 
-Phase 1: Regex-based extraction of price, discount percentage, and
-relevance scoring from deal titles and metadata.
+Two-tier approach:
+1. Ollama LLM classification (Llama 3.1 8B) -- structured extraction
+2. Regex fallback if Ollama is unavailable
 
-Phase 2 will add Ollama LLM classification (Llama 3.1 8B) with
-fallback to this regex approach if Ollama is unavailable.
+Ollama HTTP API at localhost:11434 (default).
 """
 
+import json
 import logging
+import os
 import re
+
+import httpx
 
 from lib.db import get_connection
 
 log = logging.getLogger(__name__)
+
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.1:8b-instruct-q4_0")
+OLLAMA_TIMEOUT = float(os.environ.get("OLLAMA_TIMEOUT", "10"))
 
 # Keywords that boost relevance score
 _HIGH_VALUE_KEYWORDS = {
@@ -36,10 +44,83 @@ _PCT_RE = re.compile(r'(\d{1,3})%\s*off', re.IGNORECASE)
 _SAVE_RE = re.compile(r'save\s+\$(\d{1,3}(?:,\d{3})*(?:\.\d{2})?)', re.IGNORECASE)
 
 
-def classify_entry(entry: dict) -> dict:
-    """Classify a single deal entry using regex heuristics.
+_OLLAMA_PROMPT = """Extract structured deal information from this deal listing.
+Return ONLY a JSON object with these fields:
+- product_name: string (the product being sold)
+- brand: string or null
+- price: number or null (current/sale price in USD)
+- original_price: number or null (regular/list price in USD)
+- discount_pct: number or null (percentage discount)
+- category: string (one of: electronics, home, clothing, beauty, grocery, toys, sports, auto, other)
+- relevance_score: number 1-10 (how good is this deal? 10 = exceptional)
 
-    Adds: price, original_price, discount_pct, score, category.
+Deal title: {title}
+{extra}
+
+JSON:"""
+
+
+async def _ollama_classify(entry: dict) -> dict | None:
+    """Attempt Ollama LLM classification. Returns enriched entry or None on failure."""
+    title = entry.get("title", "")
+    extra = ""
+    extra_data = entry.get("extra_data") or {}
+    if isinstance(extra_data, dict) and extra_data.get("summary"):
+        extra = f"Description: {extra_data['summary'][:200]}"
+
+    prompt = _OLLAMA_PROMPT.format(title=title, extra=extra)
+
+    try:
+        async with httpx.AsyncClient(timeout=OLLAMA_TIMEOUT) as client:
+            resp = await client.post(
+                f"{OLLAMA_URL}/api/generate",
+                json={
+                    "model": OLLAMA_MODEL,
+                    "prompt": prompt,
+                    "stream": False,
+                    "options": {"temperature": 0.1, "num_predict": 256},
+                },
+            )
+            resp.raise_for_status()
+            result = resp.json()
+            text = result.get("response", "").strip()
+
+            # Parse JSON from response (may have extra text around it)
+            json_match = re.search(r'\{[^{}]*\}', text, re.DOTALL)
+            if not json_match:
+                return None
+            parsed = json.loads(json_match.group())
+
+            # Convert Ollama relevance_score (1-10) to our 0-100 scale
+            relevance = parsed.get("relevance_score", 5)
+            ollama_score = min(relevance * 10, 100)
+
+            # Blend with regex score for robustness
+            regex_result = classify_entry_regex(entry)
+            blended_score = round(ollama_score * 0.6 + regex_result["score"] * 0.4, 1)
+
+            return {
+                **entry,
+                "price": parsed.get("price") or regex_result.get("price"),
+                "original_price": parsed.get("original_price") or regex_result.get("original_price"),
+                "discount_pct": parsed.get("discount_pct") or regex_result.get("discount_pct"),
+                "score": blended_score,
+                "category": parsed.get("category", "other"),
+                "brand": parsed.get("brand"),
+                "product_name": parsed.get("product_name"),
+            }
+    except (httpx.ConnectError, httpx.TimeoutException):
+        log.debug("Ollama unavailable, falling back to regex")
+        return None
+    except Exception as e:
+        log.debug("Ollama classification error: %s", e)
+        return None
+
+
+def classify_entry_regex(entry: dict) -> dict:
+    """Classify a single deal entry using regex heuristics (fallback).
+
+    Adds: price, original_price, discount_pct, score.
     """
     title = entry.get("title", "").lower()
     summary = (entry.get("extra_data", {}) or {}).get("summary", "") or ""
@@ -104,13 +185,40 @@ def classify_entry(entry: dict) -> dict:
     }
 
 
+# Keep old name as alias for backward compatibility in tests
+classify_entry = classify_entry_regex
+
+
+async def _is_ollama_available() -> bool:
+    """Quick health check for Ollama."""
+    try:
+        async with httpx.AsyncClient(timeout=2.0) as client:
+            resp = await client.get(f"{OLLAMA_URL}/api/tags")
+            return resp.status_code == 200
+    except Exception:
+        return False
+
+
 async def classify_batch(entries: list[dict]) -> list[dict]:
     """Classify a batch of deal entries.
 
-    Phase 1: regex-based. Phase 2: Ollama with regex fallback.
+    Uses Ollama if available, falls back to regex.
     Updates the DB with extracted price/score data.
     """
-    classified = [classify_entry(e) for e in entries]
+    use_ollama = await _is_ollama_available()
+    if use_ollama:
+        log.info("Using Ollama (%s) for deal classification", OLLAMA_MODEL)
+    else:
+        log.info("Ollama unavailable, using regex classifier")
+
+    classified = []
+    for entry in entries:
+        result = None
+        if use_ollama:
+            result = await _ollama_classify(entry)
+        if result is None:
+            result = classify_entry_regex(entry)
+        classified.append(result)
 
     # Update DB records with classification data
     conn = await get_connection()

@@ -256,3 +256,20 @@ async def get_cashback_rates(retailer_name: str) -> list[dict]:
         (retailer_name,),
     )
     return [dict(r) for r in rows]
+
+
+async def upsert_cashback_rate(
+    retailer_name: str, source: str, rate_pct: float, rate_type: str = "cashback"
+) -> None:
+    """Insert or update a cashback rate (UPSERT on retailer_name + source)."""
+    conn = await get_connection()
+    await conn.execute(
+        """INSERT INTO cashback_rates (retailer_name, source, rate_pct, rate_type, last_updated)
+           VALUES (?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+           ON CONFLICT(retailer_name, source) DO UPDATE SET
+               rate_pct = excluded.rate_pct,
+               rate_type = excluded.rate_type,
+               last_updated = excluded.last_updated""",
+        (retailer_name, source, rate_pct, rate_type),
+    )
+    await conn.commit()

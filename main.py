@@ -12,6 +12,9 @@ from datetime import datetime, time, timezone
 from telegram.ext import (
     ApplicationBuilder,
     MessageHandler,
+    ConversationHandler,
+    CommandHandler,
+    CallbackQueryHandler,
     filters,
 )
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
@@ -22,8 +25,9 @@ from deals.rss_fetcher import close_client as close_rss_client
 from lib.db import get_connection, run_migrations, seed_retailers, close_connection
 from lib.file_utils import load_json
 from lib.log_utils import setup_logging
-from lib.telegram_utils import split_message
-from scrapers.registry import init_scrapers, close_scrapers
+from lib.telegram_utils import split_message, format_price
+from scrapers.registry import init_scrapers, close_scrapers, get_all_slugs
+from cashback.optimizer import reload_cards
 from router import parse, execute
 
 log = logging.getLogger(__name__)
@@ -78,6 +82,12 @@ async def post_init(application):
             time=time(hour=22, minute=0, tzinfo=timezone.utc),
             name="deal_feed",
         )
+        # Cashback rate refresh daily at 6 AM UTC
+        jq.run_daily(
+            cashback_refresh_job,
+            time=time(hour=6, minute=0, tzinfo=timezone.utc),
+            name="cashback_refresh",
+        )
 
     log.info("Bot initialized: %d retailers loaded", len(retailers))
 
@@ -116,7 +126,9 @@ async def handle_message(update, context):
 
 
 async def price_check_job(context):
-    """Cron job: run price check graph."""
+    """Cron job: run price check graph with inline keyboards on alerts."""
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
     graph = context.application.bot_data.get("price_graph")
     if not graph:
         log.error("Price graph not initialized")
@@ -138,15 +150,48 @@ async def price_check_job(context):
             },
             config,
         )
-        # Send any notifications the graph produced
+
+        # Check scraper error rate
+        results = result.get("results", [])
+        errors = [r for r in results if r.get("error")]
+        total = len(results)
+        if total > 1 and len(errors) / total > 0.5:
+            error_msg = (
+                f"<b>Scraper Alert</b>\n"
+                f"{len(errors)}/{total} scrapers failed ({len(errors)/total*100:.0f}%)\n\n"
+                + "\n".join(f"- item {e.get('item_id')}: {e.get('error', '?')[:60]}" for e in errors[:5])
+            )
+            await context.bot.send_message(
+                chat_id=OWNER_CHAT_ID, text=error_msg, parse_mode="HTML"
+            )
+
+        # Send notifications with inline keyboards
         notifications = result.get("notifications", [])
         if notifications:
             bot = context.bot
-            for msg in notifications:
-                for chunk in split_message(msg):
+            for notif in notifications:
+                text = notif.get("text", str(notif)) if isinstance(notif, dict) else str(notif)
+                item_id = notif.get("item_id") if isinstance(notif, dict) else None
+
+                keyboard = None
+                if item_id:
+                    keyboard = InlineKeyboardMarkup([
+                        [
+                            InlineKeyboardButton("Mark Bought", callback_data=f"bought:{item_id}"),
+                            InlineKeyboardButton("View History", callback_data=f"status:{item_id}"),
+                            InlineKeyboardButton("Refresh", callback_data=f"refresh:{item_id}"),
+                        ]
+                    ])
+
+                for chunk in split_message(text):
                     await bot.send_message(
-                        chat_id=OWNER_CHAT_ID, text=chunk, parse_mode="HTML"
+                        chat_id=OWNER_CHAT_ID,
+                        text=chunk,
+                        parse_mode="HTML",
+                        reply_markup=keyboard,
                     )
+                    keyboard = None  # Only attach keyboard to first chunk
+
             log.info("Sent %d price alerts", len(notifications))
         else:
             log.info("Price check complete, no alerts")
@@ -205,6 +250,230 @@ async def deal_aggregation_job(context):
             pass
 
 
+# ---------------------------------------------------------------------------
+# Inline keyboard callback handler
+# ---------------------------------------------------------------------------
+
+async def handle_callback_query(update, context):
+    """Handle inline keyboard button presses on price alerts."""
+    query = update.callback_query
+    await query.answer()
+
+    if OWNER_CHAT_ID and update.effective_chat.id != OWNER_CHAT_ID:
+        return
+
+    data = query.data or ""
+    if ":" not in data:
+        return
+
+    action, item_id_str = data.split(":", 1)
+    if not item_id_str.isdigit():
+        return
+    item_id = int(item_id_str)
+
+    if action == "bought":
+        result = await execute({"command": "bought", "args": str(item_id)}, update.effective_chat.id)
+        await query.edit_message_reply_markup(reply_markup=None)
+        await query.message.reply_text(result, parse_mode="HTML")
+
+    elif action == "status":
+        result = await execute({"command": "status", "args": str(item_id)}, update.effective_chat.id)
+        await query.message.reply_text(result, parse_mode="HTML")
+
+    elif action == "refresh":
+        # Re-scrape this item
+        conn = await get_connection()
+        rows = await conn.execute_fetchall(
+            """SELECT ti.*, r.slug as retailer_slug, r.name as retailer_name
+               FROM tracked_items ti JOIN retailers r ON ti.retailer_id = r.id
+               WHERE ti.id = ?""",
+            (item_id,),
+        )
+        if not rows:
+            await query.message.reply_text(f"Item {item_id} not found.")
+            return
+
+        item = dict(rows[0])
+        from scrapers.registry import get_scraper, has_scraper
+        from lib.db import insert_price_history
+        slug = item.get("retailer_slug", "")
+        if has_scraper(slug):
+            scraper = get_scraper(slug)
+            result = await scraper.fetch_price_safe(item)
+            if result.get("error"):
+                await query.message.reply_text(f"Refresh failed: {result['error']}")
+            else:
+                await insert_price_history(result)
+                price = format_price(result.get("price"))
+                await query.message.reply_text(
+                    f"Refreshed <b>{item['name']}</b>: {price}", parse_mode="HTML"
+                )
+        else:
+            await query.message.reply_text(f"No scraper for {item.get('retailer_name', slug)}")
+
+
+# ---------------------------------------------------------------------------
+# /addcard ConversationHandler (multi-step, bypasses router)
+# ---------------------------------------------------------------------------
+
+CARD_NAME, CARD_BASE_RATE, CARD_CATEGORIES, CARD_CONFIRM = range(4)
+_pending_card: dict = {}
+
+
+async def addcard_start(update, context):
+    """Entry: ask for card name."""
+    if OWNER_CHAT_ID and update.effective_chat.id != OWNER_CHAT_ID:
+        return ConversationHandler.END
+    _pending_card.clear()
+    await update.message.reply_text(
+        "Let's add a credit card.\n\nWhat's the card name? (e.g. Chase Freedom Flex)"
+    )
+    return CARD_NAME
+
+
+async def addcard_name(update, context):
+    """Receive card name, ask for base earn rate."""
+    _pending_card["card_name"] = update.message.text.strip()
+    _pending_card["issuer"] = _pending_card["card_name"].split()[0]  # first word
+    await update.message.reply_text(
+        f"Card: <b>{_pending_card['card_name']}</b>\n\n"
+        "What's the base earn rate? (e.g. 2 for 2% or 2x points)\n"
+        "Just the number:",
+        parse_mode="HTML",
+    )
+    return CARD_BASE_RATE
+
+
+async def addcard_base_rate(update, context):
+    """Receive base rate, ask for category bonuses."""
+    try:
+        rate = float(update.message.text.strip().rstrip("%x"))
+    except ValueError:
+        await update.message.reply_text("Please enter a number (e.g. 2):")
+        return CARD_BASE_RATE
+    _pending_card["base_earn_rate"] = rate
+    _pending_card["point_value_cents"] = 1.0  # default
+    await update.message.reply_text(
+        "Any category bonuses? Enter as:\n"
+        "<code>category=rate</code> (one per line)\n\n"
+        "Example:\n"
+        "<code>dining=3\nelectronics=5\ngroceries=3</code>\n\n"
+        "Or send <b>none</b> if no bonuses.",
+        parse_mode="HTML",
+    )
+    return CARD_CATEGORIES
+
+
+async def addcard_categories(update, context):
+    """Receive category bonuses, show confirmation."""
+    text = update.message.text.strip()
+    bonuses = {}
+    if text.lower() != "none":
+        for line in text.splitlines():
+            if "=" in line:
+                cat, val = line.split("=", 1)
+                try:
+                    bonuses[cat.strip().lower()] = float(val.strip().rstrip("%x"))
+                except ValueError:
+                    pass
+    _pending_card["category_bonuses"] = bonuses
+
+    lines = [
+        "<b>Confirm card:</b>",
+        f"Name: {_pending_card['card_name']}",
+        f"Base rate: {_pending_card['base_earn_rate']}x",
+    ]
+    if bonuses:
+        lines.append("Bonuses:")
+        for cat, rate in bonuses.items():
+            lines.append(f"  {cat}: {rate}x")
+    lines.append("\nSave? (yes/no)")
+
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+    return CARD_CONFIRM
+
+
+async def addcard_confirm(update, context):
+    """Save or cancel the card."""
+    text = update.message.text.strip().lower()
+    if text not in ("yes", "y"):
+        await update.message.reply_text("Card not saved.")
+        _pending_card.clear()
+        return ConversationHandler.END
+
+    # Save to credit_cards.json
+    cards_path = os.path.join(CONFIG_DIR, "credit_cards.json")
+    cards = load_json(cards_path, default=[])
+    cards.append({
+        "card_name": _pending_card["card_name"],
+        "issuer": _pending_card["issuer"],
+        "portal_name": None,
+        "base_earn_rate": _pending_card["base_earn_rate"],
+        "point_value_cents": _pending_card.get("point_value_cents", 1.0),
+        "category_bonuses": _pending_card.get("category_bonuses", {}),
+    })
+    from lib.file_utils import save_json
+    save_json(cards_path, cards)
+    reload_cards()
+
+    await update.message.reply_text(
+        f"Saved <b>{_pending_card['card_name']}</b>. "
+        f"You now have {len(cards)} card(s) configured.",
+        parse_mode="HTML",
+    )
+    _pending_card.clear()
+    return ConversationHandler.END
+
+
+async def addcard_cancel(update, context):
+    """Cancel /addcard conversation."""
+    _pending_card.clear()
+    await update.message.reply_text("Card setup cancelled.")
+    return ConversationHandler.END
+
+
+def build_addcard_conversation_handler() -> ConversationHandler:
+    """Build PTB ConversationHandler for /addcard multi-step flow."""
+    return ConversationHandler(
+        entry_points=[CommandHandler("addcard", addcard_start)],
+        states={
+            CARD_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, addcard_name)],
+            CARD_BASE_RATE: [MessageHandler(filters.TEXT & ~filters.COMMAND, addcard_base_rate)],
+            CARD_CATEGORIES: [MessageHandler(filters.TEXT & ~filters.COMMAND, addcard_categories)],
+            CARD_CONFIRM: [MessageHandler(filters.TEXT & ~filters.COMMAND, addcard_confirm)],
+        },
+        fallbacks=[CommandHandler("cancel", addcard_cancel)],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Cashback refresh job
+# ---------------------------------------------------------------------------
+
+async def cashback_refresh_job(context):
+    """Cron job: refresh cashback rates from Cashback Monitor + Rakuten."""
+    from scrapers.registry import _browser_manager, _client
+    from cashback.monitor_scraper import refresh_all_rates as monitor_refresh
+    from cashback.rakuten import refresh_all_rates as rakuten_refresh
+
+    retailers = context.application.bot_data.get("retailers", [])
+    retailer_names = [r["name"] for r in retailers]
+
+    total = 0
+    try:
+        # Rakuten (httpx, fast)
+        if _client:
+            total += await rakuten_refresh(retailer_names, _client)
+
+        # Cashback Monitor (Patchright, slower)
+        if _browser_manager:
+            total += await monitor_refresh(retailer_names, _browser_manager)
+
+        log.info("Cashback refresh complete: %d rates updated", total)
+    except Exception as e:
+        log.error("Cashback refresh failed: %s", e, exc_info=True)
+
+
 def main():
     setup_logging()
 
@@ -221,7 +490,13 @@ def main():
         .build()
     )
 
-    # All messages go through the router
+    # ConversationHandler for /addcard (multi-step, bypasses router)
+    app.add_handler(build_addcard_conversation_handler())
+
+    # Inline keyboard callback handler (for price alert buttons)
+    app.add_handler(CallbackQueryHandler(handle_callback_query))
+
+    # All other messages go through the router
     app.add_handler(MessageHandler(filters.ALL, handle_message))
 
     log.info("Starting bot polling...")

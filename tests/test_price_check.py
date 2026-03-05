@@ -89,7 +89,7 @@ class TestFormatPriceAlert:
         assert "Best Buy" in msg
         assert "$79.99" in msg
 
-    def test_alert_with_cashback(self):
+    def test_alert_with_portal_only_cashback(self):
         item = {
             "name": "Test",
             "retailer_name": "Best Buy",
@@ -104,6 +104,27 @@ class TestFormatPriceAlert:
         assert "5.0%" in msg
         assert "Rakuten" in msg
         assert "$95.00" in msg
+
+    def test_alert_with_card_and_portal(self):
+        item = {
+            "name": "Test",
+            "retailer_name": "Best Buy",
+            "price": 100.0,
+            "cashback": {
+                "best_rate_pct": 8.0,
+                "card": "Chase Freedom Flex",
+                "portal": "Rakuten",
+                "portal_pct": 3.0,
+                "card_bonus_pct": 5.0,
+                "source": "Rakuten",
+                "effective_price": 92.0,
+            },
+        }
+        msg = _format_price_alert(item)
+        assert "Chase Freedom Flex" in msg
+        assert "Rakuten" in msg
+        assert "8.0%" in msg
+        assert "$92.00" in msg
 
 
 class TestGraphCompilation:

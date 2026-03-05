@@ -15,6 +15,7 @@ from langgraph.types import Send, RetryPolicy
 from graphs.state import PriceCheckState, ScrapeItemState
 from lib import db
 from lib.telegram_utils import format_price
+from cashback.optimizer import calculate_effective_price
 from scrapers.registry import get_scraper, has_scraper
 
 log = logging.getLogger(__name__)
@@ -53,16 +54,34 @@ async def scrape_item(state: ScrapeItemState) -> dict:
 
 
 async def persist_prices(state: PriceCheckState) -> dict:
-    """Write scraped prices to price_history. Skips errored items."""
+    """Write scraped prices to price_history. Skips errored items.
+
+    Tracks error rate for >50% failure notification.
+    """
     persisted = 0
+    errors = []
     for result in state["results"]:
         if result.get("error"):
             log.warning("Skipping errored result for item %s: %s",
                        result.get("item_id"), result["error"])
+            errors.append(result)
             continue
         await db.insert_price_history(result)
         persisted += 1
-    log.info("Persisted %d/%d price results", persisted, len(state["results"]))
+
+    total = len(state["results"])
+    log.info("Persisted %d/%d price results", persisted, total)
+
+    # Flag high error rate for notification in send_notifications
+    error_rate = len(errors) / total if total > 0 else 0
+    if error_rate > 0.5 and total > 1:
+        error_summary = ", ".join(
+            f"item {e.get('item_id')}: {e.get('error', '?')[:40]}"
+            for e in errors[:5]
+        )
+        log.error("High scraper failure rate: %d/%d (%.0f%%). %s",
+                  len(errors), total, error_rate * 100, error_summary)
+
     return {}
 
 
@@ -107,28 +126,49 @@ async def _should_alert(item: dict, result: dict) -> bool:
 
 
 async def lookup_cashback(state: PriceCheckState) -> dict:
-    """For each alert, find cashback rates (full optimizer is Phase 2)."""
+    """For each alert, calculate optimal cashback via 3-layer stacking."""
     cashback = []
     for alert in state.get("alerts", []):
-        rates = await db.get_cashback_rates(alert.get("retailer_name", ""))
-        best_rate = max((r["rate_pct"] for r in rates), default=0) if rates else 0
-        cashback.append({
-            **alert,
-            "cashback": {
-                "best_rate_pct": best_rate,
-                "source": rates[0]["source"] if rates else None,
-                "effective_price": round(alert["price"] * (1 - best_rate / 100), 2) if best_rate else alert["price"],
-            },
-        })
+        price = alert.get("price", 0)
+        retailer = alert.get("retailer_name", "")
+        optimized = await calculate_effective_price(price, retailer)
+        if optimized:
+            cashback.append({
+                **alert,
+                "cashback": {
+                    "best_rate_pct": optimized["total_return_pct"],
+                    "card": optimized["card"],
+                    "portal": optimized["portal"],
+                    "portal_pct": optimized["portal_pct"],
+                    "card_bonus_pct": optimized["card_bonus_pct"],
+                    "source": optimized["portal"] or optimized["card"],
+                    "effective_price": optimized["effective_price"],
+                },
+            })
+        else:
+            # No cards configured -- fall back to portal-only lookup
+            rates = await db.get_cashback_rates(retailer)
+            best_rate = max((r["rate_pct"] for r in rates), default=0) if rates else 0
+            cashback.append({
+                **alert,
+                "cashback": {
+                    "best_rate_pct": best_rate,
+                    "source": rates[0]["source"] if rates else None,
+                    "effective_price": round(price * (1 - best_rate / 100), 2) if best_rate else price,
+                },
+            })
     return {"cashback": cashback}
 
 
 async def format_notifications(state: PriceCheckState) -> dict:
-    """Format price drop alerts for Telegram."""
+    """Format price drop alerts for Telegram with item_id for inline keyboards."""
     notifications = []
     for item in state.get("cashback", []):
         msg = _format_price_alert(item)
-        notifications.append(msg)
+        notifications.append({
+            "text": msg,
+            "item_id": item.get("id") or item.get("item_id"),
+        })
     return {"notifications": notifications}
 
 
@@ -146,7 +186,12 @@ def _format_price_alert(item: dict) -> str:
         lines.append(f"Target: {format_price(target)}")
     cb = item.get("cashback", {})
     if cb.get("best_rate_pct"):
-        lines.append(f"Cashback: {cb['best_rate_pct']}% via {cb['source']}")
+        if cb.get("card") and cb.get("portal"):
+            lines.append(f"Card: {cb['card']} ({cb.get('card_bonus_pct', 0)}%)")
+            lines.append(f"Portal: {cb['portal']} ({cb.get('portal_pct', 0)}%)")
+            lines.append(f"Total Return: {cb['best_rate_pct']}%")
+        else:
+            lines.append(f"Cashback: {cb['best_rate_pct']}% via {cb.get('source', 'unknown')}")
         lines.append(f"Effective: {format_price(cb['effective_price'])}")
     if item.get("url"):
         lines.append(f"\n{item['url']}")

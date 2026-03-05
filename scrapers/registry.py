@@ -13,17 +13,21 @@ from scrapers.base import BaseScraper
 from scrapers.browser import BrowserScraper, BrowserManager
 from scrapers.bestbuy import BestBuyScraper
 from scrapers.woot import WootScraper
+from scrapers.amazon import AmazonScraper
+from scrapers.walmart import WalmartScraper
+from scrapers.target import TargetScraper
 
 log = logging.getLogger(__name__)
 
-# Phase 1 scrapers
 _REGISTRY: dict[str, type] = {
+    # Phase 1
     "bestbuy": BestBuyScraper,
     "woot": WootScraper,
-    # Phase 2+:
-    # "amazon": AmazonScraper,
-    # "walmart": WalmartScraper,
-    # "target": TargetScraper,
+    # Phase 2
+    "amazon": AmazonScraper,
+    "walmart": WalmartScraper,
+    "target": TargetScraper,
+    # Phase 3:
     # "ulta": UltaScraper,
     # "newegg": NeweggScraper,
 }
