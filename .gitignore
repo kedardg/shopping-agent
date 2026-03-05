@@ -1,0 +1,21 @@
+# Environment
+.env
+.venv/
+
+# Runtime data
+data/
+*.db
+
+# Sensitive config
+config/credit_cards.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# OS
+.DS_Store
