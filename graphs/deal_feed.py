@@ -1,7 +1,7 @@
 """LangGraph deal feed pipeline.
 
 Graph flow:
-  [parallel] fetch_reddit, fetch_slickdeals, fetch_other_feeds
+  [parallel] fetch_reddit, fetch_slickdeals, fetch_other_feeds, fetch_twitter
     -> fan-in -> deduplicate -> classify_deals
     -> format_digest -> send_digest
 """
@@ -12,6 +12,7 @@ from langgraph.graph import StateGraph, START, END
 
 from graphs.state import DealFeedState
 from deals import rss_fetcher
+from deals import twitter_fetcher
 from deals import dedup
 from deals import classifier
 from lib.telegram_utils import format_deal_digest
@@ -41,6 +42,12 @@ async def fetch_other_feeds(state: DealFeedState) -> dict:
     entries = []
     for feed in ["dealnews", "bens_bargains", "techbargains"]:
         entries += await rss_fetcher.fetch(feed)
+    return {"raw_entries": entries}
+
+
+async def fetch_twitter(state: DealFeedState) -> dict:
+    """Fetch deals from Twitter/X via AIsa API."""
+    entries = await twitter_fetcher.fetch_all()
     return {"raw_entries": entries}
 
 
@@ -89,6 +96,7 @@ def build_deal_feed_graph() -> StateGraph:
     builder.add_node("fetch_reddit", fetch_reddit)
     builder.add_node("fetch_slickdeals", fetch_slickdeals)
     builder.add_node("fetch_other_feeds", fetch_other_feeds)
+    builder.add_node("fetch_twitter", fetch_twitter)
     builder.add_node("deduplicate", deduplicate)
     builder.add_node("classify_deals", classify_deals)
     builder.add_node("format_digest", format_digest_node)
@@ -98,11 +106,13 @@ def build_deal_feed_graph() -> StateGraph:
     builder.add_edge(START, "fetch_reddit")
     builder.add_edge(START, "fetch_slickdeals")
     builder.add_edge(START, "fetch_other_feeds")
+    builder.add_edge(START, "fetch_twitter")
 
     # Fan-in: all feeds merge into dedup
     builder.add_edge("fetch_reddit", "deduplicate")
     builder.add_edge("fetch_slickdeals", "deduplicate")
     builder.add_edge("fetch_other_feeds", "deduplicate")
+    builder.add_edge("fetch_twitter", "deduplicate")
 
     builder.add_edge("deduplicate", "classify_deals")
     builder.add_edge("classify_deals", "format_digest")

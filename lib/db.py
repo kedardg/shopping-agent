@@ -258,6 +258,36 @@ async def get_cashback_rates(retailer_name: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+async def get_price_history_for_chart(item_id: int, limit: int = 100) -> list[dict]:
+    """Get price history for chart generation, oldest first."""
+    conn = await get_connection()
+    rows = await conn.execute_fetchall(
+        """SELECT price, fetched_at FROM price_history
+           WHERE item_id = ? ORDER BY fetched_at ASC LIMIT ?""",
+        (item_id, limit),
+    )
+    return [dict(r) for r in rows]
+
+
+async def get_savings_summary(days: int = 7) -> list[dict]:
+    """Get bought items with savings for weekly summary."""
+    conn = await get_connection()
+    rows = await conn.execute_fetchall(
+        """SELECT sl.item_id, sl.final_price, sl.timestamp,
+                  ti.name, r.name as retailer_name,
+                  (SELECT MAX(price) FROM price_history WHERE item_id = sl.item_id) as max_price,
+                  (SELECT MIN(price) FROM price_history WHERE item_id = sl.item_id) as min_price
+           FROM session_logs sl
+           JOIN tracked_items ti ON sl.item_id = ti.id
+           JOIN retailers r ON ti.retailer_id = r.id
+           WHERE sl.action = 'bought'
+             AND sl.timestamp >= datetime('now', ?)
+           ORDER BY sl.timestamp DESC""",
+        (f"-{days} days",),
+    )
+    return [dict(r) for r in rows]
+
+
 async def upsert_cashback_rate(
     retailer_name: str, source: str, rate_pct: float, rate_type: str = "cashback"
 ) -> None:

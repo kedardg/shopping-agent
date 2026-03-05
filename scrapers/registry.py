@@ -16,6 +16,8 @@ from scrapers.woot import WootScraper
 from scrapers.amazon import AmazonScraper
 from scrapers.walmart import WalmartScraper
 from scrapers.target import TargetScraper
+from scrapers.ulta import UltaScraper
+from scrapers.newegg import NeweggScraper
 
 log = logging.getLogger(__name__)
 
@@ -27,9 +29,9 @@ _REGISTRY: dict[str, type] = {
     "amazon": AmazonScraper,
     "walmart": WalmartScraper,
     "target": TargetScraper,
-    # Phase 3:
-    # "ulta": UltaScraper,
-    # "newegg": NeweggScraper,
+    # Phase 3
+    "ulta": UltaScraper,
+    "newegg": NeweggScraper,
 }
 
 _scrapers: dict[str, BaseScraper | BrowserScraper] = {}

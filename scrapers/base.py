@@ -2,6 +2,8 @@
 
 Used by: Best Buy, Woot, Walmart, Target, Ulta.
 Browser-based scrapers (Amazon, Newegg) use BrowserScraper instead.
+
+Includes extruct-based schema.org Product fallback for unknown page layouts.
 """
 
 import logging
@@ -11,6 +13,87 @@ from abc import ABC, abstractmethod
 import httpx
 
 log = logging.getLogger(__name__)
+
+
+def extract_schema_org_price(html: str, item: dict) -> dict | None:
+    """Extract price from schema.org Product markup using extruct.
+
+    Works as a universal fallback when retailer-specific selectors fail.
+    Handles JSON-LD, Microdata, and RDFa formats.
+    """
+    try:
+        import extruct
+    except ImportError:
+        log.debug("extruct not installed, schema.org fallback unavailable")
+        return None
+
+    try:
+        data = extruct.extract(html, syntaxes=["json-ld", "microdata", "rdfa"])
+
+        # Search JSON-LD first (most common for product pages)
+        for obj in data.get("json-ld", []):
+            result = _parse_schema_product(obj, item)
+            if result:
+                return result
+
+        # Then microdata
+        for obj in data.get("microdata", []):
+            result = _parse_schema_product(obj, item)
+            if result:
+                return result
+
+        # Then RDFa
+        for obj in data.get("rdfa", []):
+            result = _parse_schema_product(obj, item)
+            if result:
+                return result
+
+    except Exception as e:
+        log.debug("extruct extraction error: %s", e)
+
+    return None
+
+
+def _parse_schema_product(obj: dict, item: dict) -> dict | None:
+    """Parse a schema.org Product object into our price result format."""
+    obj_type = obj.get("@type", "")
+    if isinstance(obj_type, list):
+        obj_type = obj_type[0] if obj_type else ""
+
+    if obj_type != "Product":
+        return None
+
+    offers = obj.get("offers", {})
+    if isinstance(offers, list):
+        offers = offers[0] if offers else {}
+
+    # AggregateOffer has lowPrice
+    if offers.get("@type") == "AggregateOffer":
+        price = offers.get("lowPrice") or offers.get("price")
+    else:
+        price = offers.get("price")
+
+    if price is None:
+        return None
+
+    try:
+        price = float(str(price).replace(",", "").replace("$", ""))
+    except (ValueError, TypeError):
+        return None
+
+    availability = offers.get("availability", "")
+    in_stock = "InStock" in str(availability)
+
+    name = obj.get("name") or item.get("name", "")
+
+    return {
+        "item_id": item["id"],
+        "retailer_id": item.get("retailer_id"),
+        "price": price,
+        "sale_price": None,
+        "in_stock": in_stock,
+        "name": name,
+    }
 
 
 class BaseScraper(ABC):
@@ -43,6 +126,27 @@ class BaseScraper(ABC):
         except Exception as e:
             log.error("Scraper error for %s [%s]: %s", item.get("name", "?"), self.slug, e)
             return {"item_id": item["id"], "error": str(e)}
+
+    async def fetch_price_with_fallback(self, item: dict) -> dict:
+        """Fetch price with schema.org fallback. Subclasses can call this."""
+        result = await self.fetch_price(item)
+        if result and not result.get("error"):
+            return result
+
+        # Try schema.org extraction as last resort
+        url = item.get("url", "")
+        if url:
+            try:
+                resp = await self.client.get(url)
+                resp.raise_for_status()
+                schema_result = extract_schema_org_price(resp.text, item)
+                if schema_result:
+                    log.info("Schema.org fallback succeeded for %s", url)
+                    return schema_result
+            except Exception as e:
+                log.debug("Schema.org fallback failed: %s", e)
+
+        return result  # Return original error
 
     def extract_product_id(self, url: str) -> str | None:
         """Extract retailer-specific product ID from URL using config regex."""

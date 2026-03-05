@@ -15,6 +15,7 @@ dependencies = [
     "ollama",
     "aiosqlite",
     "extruct",
+    "matplotlib",
 ]
 
 [project.optional-dependencies]

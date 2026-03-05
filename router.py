@@ -13,6 +13,8 @@ from lib.file_utils import load_json
 from lib.telegram_utils import format_price, format_price_card
 from scrapers.registry import get_scraper, has_scraper
 from cashback.optimizer import calculate_effective_price
+from lib.charts import generate_price_chart
+from lib.db import get_price_history_for_chart
 
 log = logging.getLogger(__name__)
 
@@ -50,8 +52,12 @@ def parse(message: str) -> dict:
     return {"handled": True, "command": "unknown", "args": cmd}
 
 
-async def execute(parsed: dict, chat_id: int) -> str:
-    """Execute a parsed command. Async, has DB access."""
+async def execute(parsed: dict, chat_id: int) -> str | dict:
+    """Execute a parsed command. Async, has DB access.
+
+    Returns str for simple text responses, or dict with
+    {"text": str, "chart_png": bytes} when a chart is available.
+    """
     cmd = parsed.get("command", "")
     args = parsed.get("args", "")
 
@@ -279,7 +285,15 @@ async def handle_status(parsed: dict, chat_id: int) -> str:
             lines.append(f"  Total return: {optimized['total_return_pct']}%")
             lines.append(f"  Effective: {format_price(optimized['effective_price'])}")
 
-    return "\n".join(lines)
+    text = "\n".join(lines)
+
+    # Generate price chart if we have enough data points
+    history = await get_price_history_for_chart(item_id)
+    chart_png = await generate_price_chart(dict(item), history)
+    if chart_png:
+        return {"text": text, "chart_png": chart_png}
+
+    return text
 
 
 async def handle_bought(parsed: dict, chat_id: int) -> str:

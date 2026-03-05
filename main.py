@@ -88,6 +88,20 @@ async def post_init(application):
             time=time(hour=6, minute=0, tzinfo=timezone.utc),
             name="cashback_refresh",
         )
+        # Weekly savings summary every Sunday at 8 PM UTC
+        jq.run_daily(
+            weekly_savings_job,
+            time=time(hour=20, minute=0, tzinfo=timezone.utc),
+            days=(6,),  # Sunday only
+            name="weekly_savings",
+        )
+        # Weekly DB maintenance: backup, prune, analyze (Sunday 3 AM UTC)
+        jq.run_daily(
+            db_maintenance_job,
+            time=time(hour=3, minute=0, tzinfo=timezone.utc),
+            days=(6,),  # Sunday only
+            name="db_maintenance",
+        )
 
     log.info("Bot initialized: %d retailers loaded", len(retailers))
 
@@ -120,9 +134,21 @@ async def handle_message(update, context):
         return
 
     response = await execute(parsed, update.effective_chat.id)
-    # Split long messages at Telegram's 4096 char limit
-    for chunk in split_message(response):
-        await update.message.reply_text(chunk, parse_mode="HTML")
+
+    # Handle dict response with optional chart PNG
+    if isinstance(response, dict):
+        text = response.get("text", "")
+        chart_png = response.get("chart_png")
+        for chunk in split_message(text):
+            await update.message.reply_text(chunk, parse_mode="HTML")
+        if chart_png:
+            import io
+            await update.message.reply_photo(
+                photo=io.BytesIO(chart_png), caption="Price History"
+            )
+    else:
+        for chunk in split_message(response):
+            await update.message.reply_text(chunk, parse_mode="HTML")
 
 
 async def price_check_job(context):
@@ -248,6 +274,100 @@ async def deal_aggregation_job(context):
             )
         except Exception:
             pass
+
+
+# ---------------------------------------------------------------------------
+# DB maintenance
+# ---------------------------------------------------------------------------
+
+async def db_maintenance_job(context):
+    """Cron job: weekly backup, prune old data, ANALYZE."""
+    conn = await get_connection()
+    try:
+        # 1. VACUUM INTO backup
+        backup_dir = os.path.join(DATA_DIR, "backups")
+        os.makedirs(backup_dir, exist_ok=True)
+        ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+        backup_path = os.path.join(backup_dir, f"shopping_{ts}.db")
+        await conn.execute(f"VACUUM INTO '{backup_path}'")
+        size_mb = os.path.getsize(backup_path) / (1024 * 1024)
+
+        # 2. Prune price_history > 1 year
+        result = await conn.execute(
+            "DELETE FROM price_history WHERE fetched_at < datetime('now', '-365 days')"
+        )
+        pruned_prices = result.rowcount
+
+        # 3. Prune deal_feed_entries > 90 days
+        result = await conn.execute(
+            "DELETE FROM deal_feed_entries WHERE fetched_at < datetime('now', '-90 days')"
+        )
+        pruned_deals = result.rowcount
+
+        await conn.commit()
+
+        # 4. ANALYZE for query optimizer stats
+        await conn.execute("ANALYZE")
+
+        # 5. Clean old backups (keep last 4)
+        import glob
+        backups = sorted(glob.glob(os.path.join(backup_dir, "shopping_*.db")))
+        for old in backups[:-4]:
+            os.unlink(old)
+
+        log.info(
+            "DB maintenance: backup %.1fMB, pruned %d prices + %d deals",
+            size_mb, pruned_prices, pruned_deals,
+        )
+    except Exception as e:
+        log.error("DB maintenance failed: %s", e, exc_info=True)
+
+
+# ---------------------------------------------------------------------------
+# Weekly savings summary
+# ---------------------------------------------------------------------------
+
+async def weekly_savings_job(context):
+    """Cron job: send weekly savings summary."""
+    from lib.db import get_savings_summary
+
+    bought = await get_savings_summary(days=7)
+    if not bought:
+        log.info("No purchases this week, skipping savings summary")
+        return
+
+    total_spent = 0
+    total_saved_vs_max = 0
+    lines = ["<b>Weekly Savings Summary</b>\n"]
+
+    for item in bought:
+        final = item.get("final_price")
+        max_price = item.get("max_price")
+        name = item.get("name", "Unknown")
+
+        if final:
+            total_spent += final
+            line = f"- {name}: {format_price(final)}"
+            if max_price and max_price > final:
+                saved = max_price - final
+                total_saved_vs_max += saved
+                line += f" (saved {format_price(saved)} vs peak)"
+            lines.append(line)
+        else:
+            lines.append(f"- {name}: price not recorded")
+
+    lines.append(f"\n<b>Total spent:</b> {format_price(total_spent)}")
+    if total_saved_vs_max > 0:
+        lines.append(f"<b>Saved vs peak prices:</b> {format_price(total_saved_vs_max)}")
+
+    msg = "\n".join(lines)
+    try:
+        await context.bot.send_message(
+            chat_id=OWNER_CHAT_ID, text=msg, parse_mode="HTML"
+        )
+        log.info("Weekly savings summary sent")
+    except Exception as e:
+        log.error("Failed to send savings summary: %s", e)
 
 
 # ---------------------------------------------------------------------------
