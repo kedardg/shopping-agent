@@ -9,6 +9,9 @@ import logging
 import os
 from datetime import datetime, time, timezone
 
+from dotenv import load_dotenv
+load_dotenv()
+
 from telegram.ext import (
     ApplicationBuilder,
     MessageHandler,
@@ -52,10 +55,11 @@ async def post_init(application):
 
     # LangGraph checkpointer (async context manager lifecycle)
     os.makedirs(DATA_DIR, exist_ok=True)
-    checkpointer = AsyncSqliteSaver.from_conn_string(
+    checkpointer_cm = AsyncSqliteSaver.from_conn_string(
         os.path.join(DATA_DIR, "checkpoints.db")
     )
-    await checkpointer.__aenter__()
+    checkpointer = await checkpointer_cm.__aenter__()
+    application.bot_data["_checkpointer_cm"] = checkpointer_cm
     await checkpointer.setup()
 
     # Compile graphs with checkpointer
@@ -103,14 +107,30 @@ async def post_init(application):
             name="db_maintenance",
         )
 
+    # Register command menu for Telegram auto-suggest on /
+    from telegram import BotCommand
+    await application.bot.set_my_commands([
+        BotCommand("track", "Track a product by URL"),
+        BotCommand("list", "Show all tracked items"),
+        BotCommand("status", "Price history for an item"),
+        BotCommand("compare", "Cross-retailer price comparison"),
+        BotCommand("deals", "Today's deal digest"),
+        BotCommand("setthreshold", "Set price drop alert threshold"),
+        BotCommand("bought", "Mark item as purchased"),
+        BotCommand("cancel", "Stop tracking an item"),
+        BotCommand("addcard", "Add a credit card for cashback"),
+        BotCommand("backup", "Create database backup"),
+        BotCommand("help", "Show all commands"),
+    ])
+
     log.info("Bot initialized: %d retailers loaded", len(retailers))
 
 
 async def post_shutdown(application):
     """Clean up resources on shutdown."""
-    checkpointer = application.bot_data.get("checkpointer")
-    if checkpointer:
-        await checkpointer.__aexit__(None, None, None)
+    checkpointer_cm = application.bot_data.get("_checkpointer_cm")
+    if checkpointer_cm:
+        await checkpointer_cm.__aexit__(None, None, None)
     await close_scrapers()
     await close_rss_client()
     await close_connection()
@@ -134,6 +154,17 @@ async def handle_message(update, context):
         return
 
     response = await execute(parsed, update.effective_chat.id)
+
+    # Schedule background comparison if signaled by _track_item()
+    if isinstance(response, dict) and response.get("trigger_comparison"):
+        data = response["trigger_comparison"]
+        jq = context.application.job_queue
+        if jq:
+            jq.run_once(
+                comparison_job, when=0,
+                data={"item_id": data["item_id"], "chat_id": update.effective_chat.id},
+            )
+        response = response["text"]  # Send the text part immediately
 
     # Handle dict response with optional chart PNG
     if isinstance(response, dict):
@@ -592,6 +623,17 @@ async def cashback_refresh_job(context):
         log.info("Cashback refresh complete: %d rates updated", total)
     except Exception as e:
         log.error("Cashback refresh failed: %s", e, exc_info=True)
+
+
+async def comparison_job(context):
+    """PTB job: run cross-retailer comparison in background."""
+    from lib.comparison import run_comparison
+
+    data = context.job.data
+    try:
+        await run_comparison(data["item_id"], context.bot, data["chat_id"])
+    except Exception as e:
+        log.error("Cross-retailer comparison failed: %s", e, exc_info=True)
 
 
 def main():

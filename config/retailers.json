@@ -30,7 +30,7 @@
     "slug": "amazon",
     "base_url": "https://www.amazon.com",
     "scraping_method": "playwright",
-    "url_patterns": ["amazon.com/dp/", "amazon.com/gp/product/", "amazon.com/*/dp/"],
+    "url_patterns": ["amazon.com/dp/", "amazon.com/gp/product/", "amazon.com/"],
     "product_id_regex": "/(?:dp|gp/product)/([A-Z0-9]{10})",
     "mcc_category": "general"
   },
@@ -70,7 +70,7 @@
     "slug": "newegg",
     "base_url": "https://www.newegg.com",
     "scraping_method": "playwright",
-    "url_patterns": ["newegg.com/p/", "newegg.com/*/p/"],
+    "url_patterns": ["newegg.com/"],
     "product_id_regex": "/p/([A-Z0-9-]+)",
     "mcc_category": "electronics"
   },

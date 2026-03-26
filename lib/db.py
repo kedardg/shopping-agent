@@ -168,6 +168,22 @@ MIGRATIONS: list[list[str]] = [
         )
         WHERE rn = 1""",
     ],
+
+    # Version 2: Cross-retailer price comparison (product groups)
+    [
+        """CREATE TABLE product_groups (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            canonical_name  TEXT NOT NULL,
+            upc             TEXT,
+            created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        )""",
+        "CREATE INDEX idx_pg_upc ON product_groups(upc) WHERE upc IS NOT NULL",
+
+        "ALTER TABLE tracked_items ADD COLUMN group_id INTEGER REFERENCES product_groups(id)",
+        "ALTER TABLE tracked_items ADD COLUMN upc TEXT",
+        "CREATE INDEX idx_items_group ON tracked_items(group_id) WHERE group_id IS NOT NULL",
+        "CREATE INDEX idx_items_upc ON tracked_items(upc) WHERE upc IS NOT NULL",
+    ],
 ]
 
 APP_VERSION = len(MIGRATIONS)
@@ -210,11 +226,43 @@ async def get_active_items() -> list[dict]:
     conn = await get_connection()
     rows = await conn.execute_fetchall(
         """SELECT ti.id, ti.name, ti.url, ti.product_id, ti.target_price,
-                  ti.threshold_pct, ti.retailer_id,
+                  ti.threshold_pct, ti.retailer_id, ti.group_id, ti.upc,
                   r.slug as retailer_slug, r.name as retailer_name
            FROM tracked_items ti
            JOIN retailers r ON ti.retailer_id = r.id
            WHERE ti.status = 'active'"""
+    )
+    return [dict(r) for r in rows]
+
+
+async def create_product_group(name: str, upc: str | None) -> int:
+    """Create or reuse a product group by UPC and return its ID."""
+    conn = await get_connection()
+    if upc:
+        existing = await conn.execute_fetchall(
+            "SELECT id FROM product_groups WHERE upc = ?", (upc,)
+        )
+        if existing:
+            return existing[0][0]
+    cursor = await conn.execute(
+        "INSERT INTO product_groups (canonical_name, upc) VALUES (?, ?)",
+        (name, upc),
+    )
+    await conn.commit()
+    return cursor.lastrowid
+
+
+async def get_group_items(group_id: int) -> list[dict]:
+    """Load all active tracked items in a product group with retailer info."""
+    conn = await get_connection()
+    rows = await conn.execute_fetchall(
+        """SELECT ti.id, ti.name, ti.url, ti.product_id, ti.retailer_id,
+                  ti.group_id, ti.upc, ti.status,
+                  r.slug as retailer_slug, r.name as retailer_name
+           FROM tracked_items ti
+           JOIN retailers r ON ti.retailer_id = r.id
+           WHERE ti.group_id = ? AND ti.status = 'active'""",
+        (group_id,),
     )
     return [dict(r) for r in rows]
 

@@ -1,5 +1,7 @@
 """Telegram message formatting and splitting."""
 
+import html
+
 MAX_MESSAGE_LENGTH = 4096
 
 
@@ -36,8 +38,8 @@ def format_price(price: float | None) -> str:
 
 def format_price_card(item: dict, price_data: dict | None = None) -> str:
     """Format a tracked item as an HTML card for Telegram."""
-    name = item.get("name", "Unknown")
-    retailer = item.get("retailer_name", item.get("retailer_slug", ""))
+    name = html.escape(item.get("name", "Unknown"))
+    retailer = html.escape(item.get("retailer_name", item.get("retailer_slug", "")))
     lines = [f"<b>{name}</b>"]
     if retailer:
         lines.append(f"Retailer: {retailer}")
@@ -53,16 +55,63 @@ def format_price_card(item: dict, price_data: dict | None = None) -> str:
     return "\n".join(lines)
 
 
+def format_comparison_table(
+    product_name: str,
+    results: list[dict],
+) -> str:
+    """Format cross-retailer comparison as Telegram HTML.
+
+    Each result dict has: retailer_name, price, effective_price,
+    cashback_summary, in_stock.
+    """
+    # Sort by effective price (lowest first), OOS items last
+    sorted_results = sorted(
+        results,
+        key=lambda r: (not r.get("in_stock", True), r.get("effective_price", float("inf"))),
+    )
+
+    count = len(sorted_results)
+    lines = [f"<b>{html.escape(product_name)}</b> found at {count} retailer{'s' if count != 1 else ''}:\n"]
+    lines.append("Best Price After Cashback:")
+
+    for i, r in enumerate(sorted_results, 1):
+        retailer = html.escape(r["retailer_name"])
+        price = format_price(r["price"])
+        effective = format_price(r["effective_price"])
+        stock = " (OOS)" if not r.get("in_stock", True) else ""
+
+        if r.get("cashback_summary"):
+            lines.append(
+                f"  {i}. {retailer:<12} {price} -> {effective} ({r['cashback_summary']}){stock}"
+            )
+        else:
+            lines.append(f"  {i}. {retailer:<12} {price}{stock}")
+
+    lines.append(f"\nNow tracking at all {count} retailers.")
+    return "\n".join(lines)
+
+
+def format_cashback_short(effective: dict | None) -> str:
+    """Format cashback info as a short summary string."""
+    if not effective or effective.get("total_return_pct", 0) == 0:
+        return ""
+    parts = []
+    if effective.get("portal"):
+        parts.append(f"{effective['portal_pct']}% {effective['portal']}")
+    parts.append(effective["card"])
+    return " + ".join(parts)
+
+
 def format_deal_digest(deals: list[dict]) -> str:
     """Format a list of deals as an HTML digest."""
     if not deals:
         return "No new deals today."
     lines = ["<b>Today's Top Deals</b>\n"]
     for i, deal in enumerate(deals, 1):
-        title = deal.get("title", "Untitled")
-        url = deal.get("url", "")
+        title = html.escape(deal.get("title", "Untitled"))
+        url = html.escape(deal.get("url", ""))
         price = deal.get("price")
-        source = deal.get("source", "")
+        source = html.escape(deal.get("source", ""))
         line = f"{i}. <a href=\"{url}\">{title}</a>"
         if price is not None:
             line += f" - {format_price(price)}"

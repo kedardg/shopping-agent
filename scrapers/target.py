@@ -146,6 +146,57 @@ class TargetScraper(BaseScraper):
                 pass
         return None
 
+    async def search(self, query: str, search_type: str = "name") -> list[dict]:
+        """Search Target via Redsky product search API."""
+        api_base = self.config.get("api_config", {}).get(
+            "base_url", "https://redsky.target.com/redsky_aggregations/v1"
+        )
+        url = f"{api_base}/web/plp_search_v2"
+        params = {
+            "key": REDSKY_KEY,
+            "keyword": query,
+            "count": 5,
+            "offset": 0,
+            "default_purchasability_filter": "true",
+            "pricing_store_id": "3991",
+        }
+
+        try:
+            resp = await self.client.get(url, params=params)
+            if resp.status_code in (403, 404, 401):
+                log.debug("Target search returned %d", resp.status_code)
+                return []
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as e:
+            log.warning("Target search failed: %s", e)
+            return []
+
+        results = []
+        search_data = data.get("data", {}).get("search", {})
+        for product in search_data.get("products", []):
+            item_data = product.get("item", {})
+            price_data = product.get("price", {})
+
+            current = price_data.get("current_retail") or price_data.get("formatted_current_price")
+            if current is None:
+                continue
+
+            tcin = item_data.get("tcin", "")
+            title = item_data.get("product_description", {}).get("title", "")
+
+            results.append({
+                "name": title,
+                "url": f"https://www.target.com/p/-/A-{tcin}" if tcin else "",
+                "price": self._to_float(current),
+                "sale_price": None,
+                "product_id": tcin,
+                "upc": item_data.get("primary_barcode"),
+                "in_stock": product.get("fulfillment", {}).get("is_out_of_stock_in_all_store_locations") is not True,
+            })
+
+        return results
+
     @staticmethod
     def _to_float(val) -> float:
         """Convert price value (string or number) to float."""

@@ -254,6 +254,141 @@ class TestExecuteDeals:
         assert "Top Deals" in result
 
 
+class TestExecuteCompare:
+    @pytest.mark.asyncio
+    async def test_compare_missing_id(self, db_conn):
+        parsed = parse("/compare")
+        result = await execute(parsed, chat_id=123)
+        assert "Usage" in result
+
+    @pytest.mark.asyncio
+    async def test_compare_not_found(self, db_conn):
+        parsed = parse("/compare 999")
+        result = await execute(parsed, chat_id=123)
+        assert "not found" in result
+
+    @pytest.mark.asyncio
+    async def test_compare_no_group(self, db_conn):
+        await db_conn.execute(
+            "INSERT INTO retailers (name, slug, base_url) VALUES ('R', 'r', 'https://r.com')"
+        )
+        await db_conn.execute(
+            "INSERT INTO tracked_items (name, url, retailer_id) VALUES ('Solo', 'https://r.com/s', 1)"
+        )
+        await db_conn.commit()
+        parsed = parse("/compare 1")
+        result = await execute(parsed, chat_id=123)
+        assert "not part of a product group" in result
+
+    @pytest.mark.asyncio
+    async def test_compare_with_group(self, db_conn):
+        from lib.db import create_product_group
+
+        await db_conn.execute(
+            "INSERT INTO retailers (name, slug, base_url) VALUES ('Store A', 'a', 'https://a.com')"
+        )
+        await db_conn.execute(
+            "INSERT INTO retailers (name, slug, base_url) VALUES ('Store B', 'b', 'https://b.com')"
+        )
+        gid = await create_product_group("Test Product", "0123456789012")
+        await db_conn.execute(
+            "INSERT INTO tracked_items (name, url, retailer_id, group_id, status) VALUES ('Item A', 'https://a.com/p', 1, ?, 'active')",
+            (gid,),
+        )
+        await db_conn.execute(
+            "INSERT INTO tracked_items (name, url, retailer_id, group_id, status) VALUES ('Item B', 'https://b.com/p', 2, ?, 'active')",
+            (gid,),
+        )
+        await db_conn.execute(
+            "INSERT INTO price_history (item_id, retailer_id, price, in_stock) VALUES (1, 1, 299.99, 1)"
+        )
+        await db_conn.execute(
+            "INSERT INTO price_history (item_id, retailer_id, price, in_stock) VALUES (2, 2, 269.99, 1)"
+        )
+        await db_conn.commit()
+        parsed = parse("/compare 1")
+        result = await execute(parsed, chat_id=123)
+        assert "Item A" in result
+        assert "Store A" in result or "Store B" in result
+        assert "retailer" in result.lower()
+
+
+class TestExecuteBoughtGroupCascade:
+    @pytest.mark.asyncio
+    async def test_bought_cancels_group_members(self, db_conn):
+        from lib.db import create_product_group
+
+        await db_conn.execute(
+            "INSERT INTO retailers (name, slug, base_url) VALUES ('A', 'a', 'https://a.com')"
+        )
+        await db_conn.execute(
+            "INSERT INTO retailers (name, slug, base_url) VALUES ('B', 'b', 'https://b.com')"
+        )
+        gid = await create_product_group("Widget", "0123456789012")
+        await db_conn.execute(
+            "INSERT INTO tracked_items (name, retailer_id, group_id) VALUES ('Widget A', 1, ?)",
+            (gid,),
+        )
+        await db_conn.execute(
+            "INSERT INTO tracked_items (name, retailer_id, group_id) VALUES ('Widget B', 2, ?)",
+            (gid,),
+        )
+        await db_conn.commit()
+
+        parsed = parse("/bought 1 29.99")
+        result = await execute(parsed, chat_id=123)
+        assert "bought" in result.lower()
+        assert "Auto-cancelled 1" in result
+
+        # Verify DB: item 1 bought, item 2 cancelled
+        rows = await db_conn.execute_fetchall(
+            "SELECT id, status FROM tracked_items ORDER BY id"
+        )
+        assert rows[0]["status"] == "bought"
+        assert rows[1]["status"] == "cancelled"
+
+    @pytest.mark.asyncio
+    async def test_bought_no_group_no_cascade(self, db_conn):
+        await db_conn.execute(
+            "INSERT INTO retailers (name, slug, base_url) VALUES ('R', 'r', 'https://r.com')"
+        )
+        await db_conn.execute(
+            "INSERT INTO tracked_items (name, retailer_id) VALUES ('Solo', 1)"
+        )
+        await db_conn.commit()
+        parsed = parse("/bought 1")
+        result = await execute(parsed, chat_id=123)
+        assert "bought" in result.lower()
+        assert "Auto-cancelled" not in result
+
+
+class TestExecuteHelpIncludesCompare:
+    @pytest.mark.asyncio
+    async def test_help_includes_compare(self, db_conn):
+        parsed = parse("/help")
+        result = await execute(parsed, chat_id=123)
+        assert "/compare" in result
+
+
+class TestExecuteListGroupIndicator:
+    @pytest.mark.asyncio
+    async def test_list_shows_group_indicator(self, db_conn):
+        from lib.db import create_product_group
+
+        await db_conn.execute(
+            "INSERT INTO retailers (name, slug, base_url) VALUES ('R', 'r', 'https://r.com')"
+        )
+        gid = await create_product_group("Grouped Product", "012")
+        await db_conn.execute(
+            "INSERT INTO tracked_items (name, retailer_id, group_id, status) VALUES ('Item', 1, ?, 'active')",
+            (gid,),
+        )
+        await db_conn.commit()
+        parsed = parse("/list")
+        result = await execute(parsed, chat_id=123)
+        assert f"[G{gid}]" in result
+
+
 class TestExecuteUnknown:
     @pytest.mark.asyncio
     async def test_unknown_command(self, db_conn):

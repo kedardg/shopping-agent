@@ -5,12 +5,18 @@ Adapted from openclaw-research/router.py. Split into:
 - execute() -- async, DB access via handlers
 """
 
+import html
 import logging
 
 from lib.url_utils import detect_retailer, extract_product_id
 from lib.db import get_connection, seed_retailers, insert_price_history
 from lib.file_utils import load_json
-from lib.telegram_utils import format_price, format_price_card
+from lib.telegram_utils import (
+    format_cashback_short,
+    format_comparison_table,
+    format_price,
+    format_price_card,
+)
 from scrapers.registry import get_scraper, has_scraper
 from cashback.optimizer import calculate_effective_price
 from lib.charts import generate_price_chart
@@ -20,7 +26,7 @@ log = logging.getLogger(__name__)
 
 KNOWN_COMMANDS = {
     "/track", "/list", "/status", "/bought", "/cancel",
-    "/setthreshold", "/deals", "/help", "/backup",
+    "/setthreshold", "/deals", "/compare", "/help", "/backup",
 }
 
 
@@ -70,6 +76,7 @@ async def execute(parsed: dict, chat_id: int) -> str | dict:
         "cancel": handle_cancel,
         "setthreshold": handle_setthreshold,
         "deals": handle_deals,
+        "compare": handle_compare,
         "help": handle_help,
         "backup": handle_backup,
         "unknown": handle_unknown,
@@ -89,6 +96,7 @@ async def handle_help(parsed: dict, chat_id: int) -> str:
         "/track &lt;url&gt; - Track a product by URL\n"
         "/list - Show all tracked items\n"
         "/status &lt;id&gt; - Price history + cashback for an item\n"
+        "/compare &lt;id&gt; - Cross-retailer price comparison\n"
         "/setthreshold &lt;id&gt; &lt;%&gt; - Set price drop alert threshold\n"
         "/bought &lt;id&gt; [price] - Mark item as purchased\n"
         "/cancel &lt;id&gt; - Stop tracking an item\n"
@@ -118,8 +126,12 @@ async def handle_track_url(parsed: dict, chat_id: int) -> str:
     return await _track_item(url, retailer)
 
 
-async def _track_item(url: str, retailer: dict) -> str:
-    """Shared logic for tracking an item."""
+async def _track_item(url: str, retailer: dict) -> str | dict:
+    """Shared logic for tracking an item.
+
+    Returns str for simple text, or dict with trigger_comparison metadata
+    when a UPC was extracted (signals handle_message to schedule comparison).
+    """
     product_id = extract_product_id(url, retailer)
     name = product_id or url.split("/")[-1][:60]
 
@@ -148,13 +160,14 @@ async def _track_item(url: str, retailer: dict) -> str:
     item_id = cursor.lastrowid
 
     lines = [
-        f"Now tracking: <b>{name}</b>",
-        f"Retailer: {retailer['name']}",
+        f"Now tracking: <b>{html.escape(name)}</b>",
+        f"Retailer: {html.escape(retailer['name'])}",
         f"ID: {item_id}",
         f"Threshold: 10% (change with /setthreshold {item_id} &lt;%&gt;)",
     ]
 
     # Initial price scrape
+    upc = None
     slug = retailer["slug"]
     if has_scraper(slug):
         scraper = get_scraper(slug)
@@ -170,19 +183,36 @@ async def _track_item(url: str, retailer: dict) -> str:
             lines.append(f"\nCurrent price: {format_price(result.get('price'))}")
             if result.get("sale_price"):
                 lines.append(f"Sale: {format_price(result['sale_price'])}")
-            # Update item name if scraper returned a better one
+            # Update item name and UPC if scraper returned them
             scraped_name = result.get("name")
+            upc = result.get("upc")
             if scraped_name and scraped_name != product_id:
                 await conn.execute(
                     "UPDATE tracked_items SET name = ? WHERE id = ?",
                     (scraped_name, item_id),
                 )
+                lines[0] = f"Now tracking: <b>{html.escape(scraped_name)}</b>"
+            if upc:
+                await conn.execute(
+                    "UPDATE tracked_items SET upc = ? WHERE id = ?",
+                    (upc, item_id),
+                )
+            if scraped_name or upc:
                 await conn.commit()
-                lines[0] = f"Now tracking: <b>{scraped_name}</b>"
     else:
         lines.append(f"\nNo scraper available for {retailer['name']} yet (Phase 2+)")
 
-    return "\n".join(lines)
+    response = "\n".join(lines)
+
+    # Signal for background cross-retailer comparison if UPC available
+    if upc:
+        lines.append("\nSearching other retailers...")
+        return {
+            "text": "\n".join(lines),
+            "trigger_comparison": {"item_id": item_id},
+        }
+
+    return response
 
 
 async def handle_list(parsed: dict, chat_id: int) -> str:
@@ -190,6 +220,7 @@ async def handle_list(parsed: dict, chat_id: int) -> str:
     conn = await get_connection()
     rows = await conn.execute_fetchall(
         """SELECT ti.id, ti.name, ti.target_price, ti.threshold_pct,
+                  ti.group_id,
                   r.name as retailer_name, r.slug as retailer_slug,
                   vlp.price, vlp.sale_price, vlp.in_stock
            FROM tracked_items ti
@@ -206,11 +237,12 @@ async def handle_list(parsed: dict, chat_id: int) -> str:
     for row in rows:
         if row["retailer_name"] != current_retailer:
             current_retailer = row["retailer_name"]
-            lines.append(f"\n<b>{current_retailer}</b>")
+            lines.append(f"\n<b>{html.escape(current_retailer)}</b>")
         price_str = format_price(row["price"]) if row["price"] is not None else "no price yet"
         stock = "" if row["in_stock"] is None else (" (OOS)" if not row["in_stock"] else "")
         target = f" | target {format_price(row['target_price'])}" if row["target_price"] else ""
-        lines.append(f"  [{row['id']}] {row['name']} - {price_str}{stock}{target}")
+        group = f" [G{row['group_id']}]" if row["group_id"] else ""
+        lines.append(f"  [{row['id']}] {html.escape(row['name'])} - {price_str}{stock}{target}{group}")
 
     return "\n".join(lines)
 
@@ -245,8 +277,8 @@ async def handle_status(parsed: dict, chat_id: int) -> str:
     )
 
     lines = [
-        f"<b>{item['name']}</b>",
-        f"Retailer: {item['retailer_name']}",
+        f"<b>{html.escape(item['name'])}</b>",
+        f"Retailer: {html.escape(item['retailer_name'])}",
         f"Status: {item['status']}",
         f"Threshold: {item['threshold_pct']}%",
     ]
@@ -254,6 +286,8 @@ async def handle_status(parsed: dict, chat_id: int) -> str:
         lines.append(f"Target: {format_price(item['target_price'])}")
     if item["url"]:
         lines.append(f"URL: {item['url']}")
+    if item["group_id"]:
+        lines.append(f"Product group: G{item['group_id']} (/compare {item_id})")
 
     s = stats[0]
     if s["total"] > 0:
@@ -307,7 +341,7 @@ async def handle_bought(parsed: dict, chat_id: int) -> str:
 
     conn = await get_connection()
     row = await conn.execute_fetchall(
-        "SELECT id, name, status FROM tracked_items WHERE id = ?", (item_id,)
+        "SELECT id, name, status, group_id FROM tracked_items WHERE id = ?", (item_id,)
     )
     if not row:
         return f"Item {item_id} not found."
@@ -321,10 +355,24 @@ async def handle_bought(parsed: dict, chat_id: int) -> str:
         "INSERT INTO session_logs (item_id, action, final_price) VALUES (?, 'bought', ?)",
         (item_id, final_price),
     )
+
+    # Auto-cancel other items in the same product group
+    cancelled_count = 0
+    if row[0]["group_id"]:
+        group_id = row[0]["group_id"]
+        result = await conn.execute(
+            "UPDATE tracked_items SET status = 'cancelled' WHERE group_id = ? AND id != ? AND status = 'active'",
+            (group_id, item_id),
+        )
+        cancelled_count = result.rowcount
+
     await conn.commit()
 
     price_str = f" for {format_price(final_price)}" if final_price else ""
-    return f"Marked <b>{row[0]['name']}</b> as bought{price_str}."
+    msg = f"Marked <b>{html.escape(row[0]['name'])}</b> as bought{price_str}."
+    if cancelled_count > 0:
+        msg += f"\nAuto-cancelled {cancelled_count} other retailer(s) in the same product group."
+    return msg
 
 
 async def handle_cancel(parsed: dict, chat_id: int) -> str:
@@ -352,7 +400,7 @@ async def handle_cancel(parsed: dict, chat_id: int) -> str:
     )
     await conn.commit()
 
-    return f"Stopped tracking <b>{row[0]['name']}</b>."
+    return f"Stopped tracking <b>{html.escape(row[0]['name'])}</b>."
 
 
 async def handle_setthreshold(parsed: dict, chat_id: int) -> str:
@@ -382,7 +430,7 @@ async def handle_setthreshold(parsed: dict, chat_id: int) -> str:
     )
     await conn.commit()
 
-    return f"Threshold for <b>{row[0]['name']}</b> set to {pct}%."
+    return f"Threshold for <b>{html.escape(row[0]['name'])}</b> set to {pct}%."
 
 
 async def handle_deals(parsed: dict, chat_id: int) -> str:
@@ -410,6 +458,7 @@ async def handle_deals(parsed: dict, chat_id: int) -> str:
         """SELECT title, url, price, source, score, discount_pct
            FROM deal_feed_entries
            WHERE DATE(fetched_at) = DATE('now')
+             AND score >= 15
            ORDER BY score DESC
            LIMIT 10"""
     )
@@ -422,7 +471,7 @@ async def handle_deals(parsed: dict, chat_id: int) -> str:
 
     lines = ["<b>Today's Top Deals</b>\n"]
     for i, row in enumerate(rows, 1):
-        line = f"{i}. <a href=\"{row['url']}\">{row['title']}</a>"
+        line = f"{i}. <a href=\"{html.escape(row['url'])}\">{html.escape(row['title'])}</a>"
         if row["price"] is not None:
             line += f" - {format_price(row['price'])}"
         if row["discount_pct"] is not None:
@@ -432,13 +481,75 @@ async def handle_deals(parsed: dict, chat_id: int) -> str:
         lines.append(line)
 
     total = await conn.execute_fetchall(
-        "SELECT COUNT(*) as cnt FROM deal_feed_entries WHERE DATE(fetched_at) = DATE('now')"
+        "SELECT COUNT(*) as cnt FROM deal_feed_entries WHERE DATE(fetched_at) = DATE('now') AND score >= 15"
     )
     total_count = total[0]["cnt"] if total else 0
     if total_count > 10:
         lines.append(f"\n<i>Showing top 10 of {total_count} deals today</i>")
 
     return "\n".join(lines)
+
+
+async def handle_compare(parsed: dict, chat_id: int) -> str:
+    """Show cross-retailer price comparison for an item's product group."""
+    args = parsed.get("args", "").strip()
+    if not args or not args.isdigit():
+        return "Usage: /compare &lt;item ID&gt;"
+
+    item_id = int(args)
+    conn = await get_connection()
+
+    # Get item with group info
+    item_rows = await conn.execute_fetchall(
+        """SELECT ti.id, ti.name, ti.group_id, r.name as retailer_name
+           FROM tracked_items ti JOIN retailers r ON ti.retailer_id = r.id
+           WHERE ti.id = ?""",
+        (item_id,),
+    )
+    if not item_rows:
+        return f"Item {item_id} not found."
+
+    item = item_rows[0]
+    if not item["group_id"]:
+        return f"Item {item_id} is not part of a product group. No cross-retailer data available."
+
+    # Load all group members with latest prices
+    group_rows = await conn.execute_fetchall(
+        """SELECT ti.id, ti.name, ti.status,
+                  r.name as retailer_name,
+                  vlp.price, vlp.in_stock
+           FROM tracked_items ti
+           JOIN retailers r ON ti.retailer_id = r.id
+           LEFT JOIN v_latest_prices vlp ON vlp.item_id = ti.id
+           WHERE ti.group_id = ?
+           ORDER BY vlp.price ASC""",
+        (item["group_id"],),
+    )
+
+    if not group_rows:
+        return "No items found in this product group."
+
+    # Build comparison data with effective prices
+    results = []
+    for row in group_rows:
+        if row["status"] != "active":
+            continue
+        price = row["price"]
+        if price is None:
+            continue
+        effective = await calculate_effective_price(price, row["retailer_name"])
+        results.append({
+            "retailer_name": row["retailer_name"],
+            "price": price,
+            "effective_price": effective["effective_price"] if effective else price,
+            "cashback_summary": format_cashback_short(effective) if effective else "",
+            "in_stock": bool(row["in_stock"]) if row["in_stock"] is not None else True,
+        })
+
+    if not results:
+        return "No active items with prices in this product group."
+
+    return format_comparison_table(item["name"], results)
 
 
 async def handle_backup(parsed: dict, chat_id: int) -> str:

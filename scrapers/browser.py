@@ -4,6 +4,7 @@ Used by: Amazon, Newegg.
 These don't need an httpx client — they use Patchright browser contexts.
 """
 
+import asyncio
 import logging
 import re
 from abc import ABC, abstractmethod
@@ -17,9 +18,12 @@ class BrowserManager:
     Vends fresh browser contexts per scrape to prevent memory accumulation.
     """
 
+    _MAX_CONCURRENT_CONTEXTS = 2
+
     def __init__(self, browser, playwright):
         self._browser = browser
         self._playwright = playwright
+        self._semaphore = asyncio.Semaphore(self._MAX_CONCURRENT_CONTEXTS)
 
     @classmethod
     async def create(cls):
@@ -30,15 +34,33 @@ class BrowserManager:
         return cls(browser, pw)
 
     async def new_context(self):
-        """Create a fresh browser context with anti-fingerprint defaults."""
-        return await self._browser.new_context(
-            viewport={"width": 1920, "height": 1080},
-            user_agent=(
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            ),
-        )
+        """Create a fresh browser context with anti-fingerprint defaults.
+
+        Acquires semaphore to cap concurrent contexts at _MAX_CONCURRENT_CONTEXTS.
+        Caller must call context.close() to release the semaphore.
+        """
+        await self._semaphore.acquire()
+        try:
+            ctx = await self._browser.new_context(
+                viewport={"width": 1920, "height": 1080},
+                user_agent=(
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/131.0.0.0 Safari/537.36"
+                ),
+            )
+        except Exception:
+            self._semaphore.release()
+            raise
+        # Wrap close to release semaphore
+        original_close = ctx.close
+
+        async def close_and_release():
+            await original_close()
+            self._semaphore.release()
+
+        ctx.close = close_and_release
+        return ctx
 
     async def close(self):
         await self._browser.close()
@@ -63,6 +85,15 @@ class BrowserScraper(ABC):
             or {"item_id": int, "error": str} on failure.
         """
         ...
+
+    async def search(self, query: str, search_type: str = "name") -> list[dict]:
+        """Search retailer for a product by UPC or name.
+
+        Returns:
+            [{"name": str, "url": str, "price": float|None,
+              "product_id": str, "upc": str|None, "in_stock": bool}]
+        """
+        return []  # Default: browser retailers don't support search in v1
 
     async def fetch_price_safe(self, item: dict) -> dict:
         """Wrapper that guarantees no exception escapes (superstep safety)."""

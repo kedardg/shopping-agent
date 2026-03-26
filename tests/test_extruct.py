@@ -5,7 +5,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
-from scrapers.base import extract_schema_org_price, _parse_schema_product
+from scrapers.base import extract_schema_org_price, _parse_schema_product, _normalize_upc
 
 
 class TestParseSchemaProduct:
@@ -87,3 +87,69 @@ class TestExtractSchemaOrgPrice:
         html = "<html><body><p>No schema here</p></body></html>"
         result = extract_schema_org_price(html, {"id": 11})
         assert result is None
+
+
+class TestNormalizeUpc:
+    def test_12_digit_padded_to_13(self):
+        assert _normalize_upc("195296426481") == "0195296426481"
+
+    def test_13_digit_unchanged(self):
+        assert _normalize_upc("0195296426481") == "0195296426481"
+
+    def test_strips_non_digits(self):
+        assert _normalize_upc("0-195296-426481") == "0195296426481"
+
+    def test_8_digit_gtin(self):
+        assert _normalize_upc("12345678") == "12345678"
+
+
+class TestParseSchemaProductUpc:
+    def test_gtin13_extracted(self):
+        obj = {
+            "@type": "Product",
+            "name": "Headphones",
+            "gtin13": "0195296426481",
+            "offers": {"price": "278.00", "availability": "InStock"},
+        }
+        result = _parse_schema_product(obj, {"id": 20})
+        assert result["upc"] == "0195296426481"
+
+    def test_gtin12_padded(self):
+        obj = {
+            "@type": "Product",
+            "name": "Headphones",
+            "gtin12": "195296426481",
+            "offers": {"price": "278.00", "availability": "InStock"},
+        }
+        result = _parse_schema_product(obj, {"id": 21})
+        assert result["upc"] == "0195296426481"
+
+    def test_gtin_field_fallback(self):
+        obj = {
+            "@type": "Product",
+            "name": "Widget",
+            "gtin": "0195296426481",
+            "offers": {"price": "10.00", "availability": "InStock"},
+        }
+        result = _parse_schema_product(obj, {"id": 22})
+        assert result["upc"] == "0195296426481"
+
+    def test_no_gtin_returns_none(self):
+        obj = {
+            "@type": "Product",
+            "name": "No UPC",
+            "offers": {"price": "5.00", "availability": "InStock"},
+        }
+        result = _parse_schema_product(obj, {"id": 23})
+        assert result["upc"] is None
+
+    def test_upc_in_full_html_extraction(self):
+        html = '''<html><head>
+        <script type="application/ld+json">
+        {"@type": "Product", "name": "Test",
+         "gtin13": "0195296426481",
+         "offers": {"price": "99.99", "availability": "InStock"}}
+        </script></head><body></body></html>'''
+        result = extract_schema_org_price(html, {"id": 30})
+        assert result is not None
+        assert result["upc"] == "0195296426481"

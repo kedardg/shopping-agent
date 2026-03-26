@@ -54,6 +54,14 @@ def extract_schema_org_price(html: str, item: dict) -> dict | None:
     return None
 
 
+def _normalize_upc(raw: str) -> str:
+    """Normalize UPC to 13-digit EAN-13 format (pad UPC-12 with leading zero)."""
+    digits = re.sub(r"\D", "", str(raw))
+    if len(digits) == 12:
+        digits = "0" + digits  # UPC-A -> EAN-13
+    return digits
+
+
 def _parse_schema_product(obj: dict, item: dict) -> dict | None:
     """Parse a schema.org Product object into our price result format."""
     obj_type = obj.get("@type", "")
@@ -86,6 +94,13 @@ def _parse_schema_product(obj: dict, item: dict) -> dict | None:
 
     name = obj.get("name") or item.get("name", "")
 
+    # Product identifiers for cross-retailer matching
+    raw_upc = (
+        obj.get("gtin13") or obj.get("gtin12") or obj.get("gtin")
+        or obj.get("gtin8") or obj.get("gtin14")
+    )
+    upc = _normalize_upc(raw_upc) if raw_upc else None
+
     return {
         "item_id": item["id"],
         "retailer_id": item.get("retailer_id"),
@@ -93,6 +108,7 @@ def _parse_schema_product(obj: dict, item: dict) -> dict | None:
         "sale_price": None,
         "in_stock": in_stock,
         "name": name,
+        "upc": upc,
     }
 
 
@@ -114,6 +130,15 @@ class BaseScraper(ABC):
             or {"item_id": int, "error": str} on failure.
         """
         ...
+
+    async def search(self, query: str, search_type: str = "name") -> list[dict]:
+        """Search retailer for a product by UPC or name.
+
+        Returns:
+            [{"name": str, "url": str, "price": float|None,
+              "product_id": str, "upc": str|None, "in_stock": bool}]
+        """
+        return []  # Default: retailer doesn't support search
 
     async def fetch_price_safe(self, item: dict) -> dict:
         """Wrapper that guarantees no exception escapes (superstep safety).

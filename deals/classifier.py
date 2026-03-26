@@ -34,6 +34,18 @@ _MEDIUM_VALUE_KEYWORDS = {
     "promo", "refurbished", "open box", "renewed",
 }
 
+# Junk patterns: not real product deals, should be filtered out
+_JUNK_KEYWORDS = {
+    "credit card", "sign up bonus", "apply now", "get approved",
+    "cash back card", "rewards card", "annual fee", "intro apr",
+    "balance transfer", "credit score", "pre-approved",
+    "survey", "sweepstakes", "giveaway", "enter to win",
+    "subscription box", "free trial", "cancel anytime",
+    "referral", "refer a friend", "invite code",
+    "warranty extension", "extended warranty plan",
+    "membership", "join now", "prime day prediction",
+}
+
 # Price pattern: $XX.XX or $X,XXX.XX
 _PRICE_RE = re.compile(r'\$(\d{1,3}(?:,\d{3})*(?:\.\d{2})?)')
 
@@ -95,8 +107,12 @@ async def _ollama_classify(entry: dict) -> dict | None:
             relevance = parsed.get("relevance_score", 5)
             ollama_score = min(relevance * 10, 100)
 
-            # Blend with regex score for robustness
+            # Check junk filter (reuse regex result which catches junk)
             regex_result = classify_entry_regex(entry)
+            if regex_result["score"] == 0.0:
+                return regex_result  # Junk detected, skip Ollama blend
+
+            # Blend with regex score for robustness
             blended_score = round(ollama_score * 0.6 + regex_result["score"] * 0.4, 1)
 
             return {
@@ -141,6 +157,17 @@ def classify_entry_regex(entry: dict) -> dict:
 
     # Score calculation (0-100)
     score = 0.0
+
+    # Junk penalty: zero out entries that aren't real product deals
+    for junk in _JUNK_KEYWORDS:
+        if junk in text:
+            return {
+                **entry,
+                "price": price,
+                "original_price": original_price,
+                "discount_pct": discount_pct,
+                "score": 0.0,
+            }
 
     # Discount-based scoring (0-40 points)
     if discount_pct:

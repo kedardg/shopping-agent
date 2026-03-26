@@ -44,8 +44,9 @@ async def test_wal_mode(db_conn):
 
 @pytest.mark.asyncio
 async def test_user_version_set(db_conn):
+    from lib.db import APP_VERSION
     result = await db_conn.execute_fetchall("PRAGMA user_version")
-    assert result[0][0] == 1
+    assert result[0][0] == APP_VERSION
 
 
 @pytest.mark.asyncio
@@ -114,3 +115,83 @@ async def test_updated_at_trigger(db_conn):
         "SELECT updated_at FROM tracked_items WHERE id = 1"
     )
     assert rows[0]["updated_at"] != original_updated
+
+
+# ---------------------------------------------------------------------------
+# Version 2 migration: product_groups + tracked_items columns
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_v2_product_groups_table(db_conn):
+    """Version 2 migration creates product_groups table."""
+    tables = await db_conn.execute_fetchall(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name = 'product_groups'"
+    )
+    assert len(tables) == 1
+
+
+@pytest.mark.asyncio
+async def test_v2_tracked_items_has_group_id_and_upc(db_conn):
+    """Version 2 adds group_id and upc columns to tracked_items."""
+    cols = await db_conn.execute_fetchall("PRAGMA table_info(tracked_items)")
+    col_names = [c["name"] for c in cols]
+    assert "group_id" in col_names
+    assert "upc" in col_names
+
+
+@pytest.mark.asyncio
+async def test_create_product_group(db_conn):
+    from lib.db import create_product_group
+
+    gid = await create_product_group("Sony WH-1000XM5", "0195296426481")
+    assert gid is not None
+    assert gid > 0
+
+    rows = await db_conn.execute_fetchall(
+        "SELECT canonical_name, upc FROM product_groups WHERE id = ?", (gid,)
+    )
+    assert rows[0]["canonical_name"] == "Sony WH-1000XM5"
+    assert rows[0]["upc"] == "0195296426481"
+
+
+@pytest.mark.asyncio
+async def test_create_product_group_no_upc(db_conn):
+    from lib.db import create_product_group
+
+    gid = await create_product_group("Unknown Product", None)
+    rows = await db_conn.execute_fetchall(
+        "SELECT upc FROM product_groups WHERE id = ?", (gid,)
+    )
+    assert rows[0]["upc"] is None
+
+
+@pytest.mark.asyncio
+async def test_get_group_items(db_conn):
+    from lib.db import seed_retailers, create_product_group, get_group_items
+
+    await seed_retailers(db_conn, [
+        {"name": "Store A", "slug": "a", "base_url": "https://a.com", "scraping_method": "http"},
+        {"name": "Store B", "slug": "b", "base_url": "https://b.com", "scraping_method": "http"},
+    ])
+
+    gid = await create_product_group("Test Product", "0123456789012")
+
+    # Insert two items in the group, one cancelled
+    await db_conn.execute(
+        "INSERT INTO tracked_items (name, retailer_id, group_id, upc, status) VALUES (?, 1, ?, ?, 'active')",
+        ("Item A", gid, "0123456789012"),
+    )
+    await db_conn.execute(
+        "INSERT INTO tracked_items (name, retailer_id, group_id, upc, status) VALUES (?, 2, ?, ?, 'active')",
+        ("Item B", gid, "0123456789012"),
+    )
+    await db_conn.execute(
+        "INSERT INTO tracked_items (name, retailer_id, group_id, upc, status) VALUES (?, 1, ?, ?, 'cancelled')",
+        ("Item C", gid, "0123456789012"),
+    )
+    await db_conn.commit()
+
+    items = await get_group_items(gid)
+    assert len(items) == 2  # only active items
+    names = {it["name"] for it in items}
+    assert names == {"Item A", "Item B"}

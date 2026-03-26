@@ -56,10 +56,14 @@ async def scrape_item(state: ScrapeItemState) -> dict:
 async def persist_prices(state: PriceCheckState) -> dict:
     """Write scraped prices to price_history. Skips errored items.
 
+    Also backfills UPC on items that don't have one yet.
     Tracks error rate for >50% failure notification.
     """
     persisted = 0
     errors = []
+    items_by_id = {i["id"]: i for i in state.get("items", [])}
+    conn = await db.get_connection()
+
     for result in state["results"]:
         if result.get("error"):
             log.warning("Skipping errored result for item %s: %s",
@@ -68,6 +72,18 @@ async def persist_prices(state: PriceCheckState) -> dict:
             continue
         await db.insert_price_history(result)
         persisted += 1
+
+        # Backfill UPC if scraper returned one and item doesn't have it yet
+        upc = result.get("upc")
+        item_id = result.get("item_id")
+        if upc and item_id:
+            item = items_by_id.get(item_id)
+            if item and not item.get("upc"):
+                await conn.execute(
+                    "UPDATE tracked_items SET upc = ? WHERE id = ? AND upc IS NULL",
+                    (upc, item_id),
+                )
+                log.info("Backfilled UPC %s for item %d", upc, item_id)
 
     total = len(state["results"])
     log.info("Persisted %d/%d price results", persisted, total)
@@ -160,6 +176,71 @@ async def lookup_cashback(state: PriceCheckState) -> dict:
     return {"cashback": cashback}
 
 
+async def check_group_shifts(state: PriceCheckState) -> dict:
+    """For items with group_id, check if best effective price shifted to another retailer."""
+    # Group results by group_id
+    groups: dict[int, list[dict]] = {}
+    items_by_id = {i["id"]: i for i in state["items"]}
+
+    for result in state["results"]:
+        if result.get("error"):
+            continue
+        item = items_by_id.get(result["item_id"])
+        if not item or not item.get("group_id"):
+            continue
+        gid = item["group_id"]
+        groups.setdefault(gid, []).append({**result, **item})
+
+    new_alerts = []
+    for gid, members in groups.items():
+        if len(members) < 2:
+            continue
+
+        # Calculate effective price for each member
+        best = None
+        for m in members:
+            price = m.get("price", 0)
+            if price <= 0:
+                continue
+            retailer = m.get("retailer_name", "")
+            effective = await calculate_effective_price(price, retailer)
+            eff_price = effective["effective_price"] if effective else price
+            if best is None or eff_price < best["effective_price"]:
+                best = {
+                    "item_id": m["item_id"],
+                    "name": m.get("name", ""),
+                    "retailer_name": retailer,
+                    "price": price,
+                    "effective_price": eff_price,
+                    "group_id": gid,
+                }
+
+        if not best:
+            continue
+
+        # Check if this is already in alerts (already triggered by threshold)
+        already_alerted = any(
+            a.get("item_id") == best["item_id"] for a in state.get("alerts", [])
+        )
+        if already_alerted:
+            continue
+
+        # Add a group-shift alert
+        new_alerts.append({
+            **best,
+            "cashback": {
+                "best_rate_pct": 0,
+                "effective_price": best["effective_price"],
+            },
+            "_group_shift": True,
+        })
+
+    # Merge new group alerts into cashback list
+    existing_cashback = list(state.get("cashback", []))
+    existing_cashback.extend(new_alerts)
+    return {"cashback": existing_cashback}
+
+
 async def format_notifications(state: PriceCheckState) -> dict:
     """Format price drop alerts for Telegram with item_id for inline keyboards."""
     notifications = []
@@ -174,6 +255,14 @@ async def format_notifications(state: PriceCheckState) -> dict:
 
 def _format_price_alert(item: dict) -> str:
     """Format a single price alert as HTML for Telegram."""
+    if item.get("_group_shift"):
+        return (
+            f"<b>Best Deal Shift: {item.get('name', 'Unknown')}</b>\n"
+            f"Best price now at {item.get('retailer_name', '')}: "
+            f"{format_price(item.get('price'))} "
+            f"(effective: {format_price(item.get('effective_price', item.get('price')))})\n"
+            f"Use /compare {item.get('item_id', '?')} for full comparison"
+        )
     lines = [
         f"<b>Price Alert: {item.get('name', 'Unknown')}</b>",
         f"Retailer: {item.get('retailer_name', '')}",
@@ -229,6 +318,7 @@ def build_price_check_graph() -> StateGraph:
     builder.add_node("persist_prices", persist_prices)
     builder.add_node("check_thresholds", check_thresholds)
     builder.add_node("lookup_cashback", lookup_cashback)
+    builder.add_node("check_group_shifts", check_group_shifts)
     builder.add_node("format_notifications", format_notifications)
     builder.add_node("send_notifications", send_notifications)
 
@@ -237,7 +327,8 @@ def build_price_check_graph() -> StateGraph:
     builder.add_edge("scrape_item", "persist_prices")
     builder.add_edge("persist_prices", "check_thresholds")
     builder.add_edge("check_thresholds", "lookup_cashback")
-    builder.add_edge("lookup_cashback", "format_notifications")
+    builder.add_edge("lookup_cashback", "check_group_shifts")
+    builder.add_edge("check_group_shifts", "format_notifications")
     builder.add_edge("format_notifications", "send_notifications")
     builder.add_edge("send_notifications", END)
 
